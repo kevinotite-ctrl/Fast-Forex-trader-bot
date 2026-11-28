@@ -1702,7 +1702,7 @@ def daily_summary_loop():
 
 
 # =========================================================
-# QUICK TRADE MODULE (OTC ONLY • MOMENTUM + PRO SCANNER + SMART RECOVERY)
+# QUICK TRADE MODULE (OTC ONLY • FAST SCANNER • SMART RECOVERY)
 # =========================================================
 QT_STATE = {}           # {cid: {"pair": str, "duration": int, "amount": float, "is_recovery": bool}}
 QT_LAST_OUTCOME = {}    # {(cid, bal_mode): {"status": "WIN" | "LOSS", "stake": float, "duration": int}}
@@ -1714,6 +1714,19 @@ QT_PRESETS_USD = [1, 2, 5, 10]
 QT_RECOVERY_MULT = 2.1
 QT_MAX_RECOVERY_NGN = 25000.0
 QT_MAX_RECOVERY_USD = 25.0
+
+
+def _qt_ensure_iq_fast() -> bool:
+    global IQ_CONNECTED
+    if iq is not None and IQ_CONNECTED:
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                if iq.check_connect():
+                    return True
+        except Exception:
+            pass
+    return iq_reconnect()
 
 
 def qt_is_otc(pair: str) -> bool:
@@ -1779,27 +1792,32 @@ def qt_build_bar(score: int) -> str:
     return ("🟩" * filled) + ("⬜" * (8 - filled))
 
 
-def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
+def qt_scan_otc_pair(pair: str, duration_sec: int = 60, fast_exec: bool = False) -> dict:
     """
-    Always-on OTC Quick Trade scanner with Momentum + EMA(5/13) + Candle Impulse + RSI(7).
+    Fast always-on OTC Quick Trade scanner with Momentum + EMA(5/13) + Candle Impulse + RSI(7).
     Always returns signal = "CALL" or "PUT" so Quick Trade always places a trade when executed.
     """
     pair = pair.strip().upper()
-    payout_pct = int(round(get_payout(pair) * 100))
+    if fast_exec:
+        payout_pct = int(round(PAYOUT_CACHE.get(pair, 0.85) * 100))
+    else:
+        payout_pct = int(round(get_payout(pair) * 100))
+
     candle_size = 30 if duration_sec == 30 else 60
+    candle_count = 20 if fast_exec else 35
 
     df = None
-    if IQ_CONNECTED or iq_reconnect():
+    if _qt_ensure_iq_fast():
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                raw = iq.get_candles(pair, candle_size, 40, time.time())
-            if raw and len(raw) >= 15:
+                raw = iq.get_candles(pair, candle_size, candle_count, time.time())
+            if raw and len(raw) >= 14:
                 df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
         except Exception:
             df = None
 
-    if df is None or len(df) < 15:
+    if df is None or len(df) < 14:
         fallback_dir = "CALL" if (int(time.time()) % 2 == 0) else "PUT"
         return {
             "pair": pair,
@@ -1825,7 +1843,6 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
     c_prev = float(close.iloc[-2])
     c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
 
-    # 3-bar momentum (% change)
     mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
     if mom_pct >= 0.03:
         mom_badge = f"🚀 +{mom_pct:.2f}%"
@@ -1837,13 +1854,11 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
     call_pts = 0
     put_pts = 0
 
-    # 1. EMA(5) vs EMA(13)
     if ema5 >= ema13:
         call_pts += 1
     else:
         put_pts += 1
 
-    # 2. Latest candle impulse
     if c_now >= o_now and c_now >= c_prev:
         call_pts += 1
     elif c_now < o_now and c_now < c_prev:
@@ -1854,13 +1869,11 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
         else:
             put_pts += 1
 
-    # 3. Momentum directional push
     if mom_pct > 0.005:
         call_pts += 1
     elif mom_pct < -0.005:
         put_pts += 1
     else:
-        # Tie-breaker using RSI(7) midpoint (50)
         if r7 < 50.0:
             call_pts += 1
         else:
@@ -1891,7 +1904,7 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
 
 
 def qt_scan_all_otc(duration_sec: int = 60):
-    scans = [qt_scan_otc_pair(p, duration_sec) for p in qt_get_otc_pool()]
+    scans = [qt_scan_otc_pair(p, duration_sec, fast_exec=False) for p in qt_get_otc_pool()]
     scans.sort(key=lambda x: x["score"], reverse=True)
     return scans
 
@@ -1935,7 +1948,7 @@ def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec:
     pair = pair.strip().upper()
     if not qt_is_otc(pair):
         return False, None, False, "Only -OTC pairs allowed in Quick Trade"
-    if not IQ_CONNECTED and not iq_reconnect():
+    if not _qt_ensure_iq_fast():
         return False, None, False, "IQ Option not connected"
 
     sync_currency_config()
@@ -1993,7 +2006,7 @@ def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate:
                                 return "LOSS", -abs(float(stake))
         except Exception:
             pass
-        time.sleep(2)
+        time.sleep(1.5)
     return "PENDING", 0.0
 
 
@@ -2085,24 +2098,21 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
     duration = state["duration"]
     time_lbl = "30 Sec" if duration == 30 else "1 Min"
     mode_tag = "🛡️ Smart Recovery" if is_recovery else "⚡ OTC Quick Trade"
-    snap = qt_scan_otc_pair(pair, duration)
 
-    analyzing_txt = (
-        f"🔍 **Analyzing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
+    fast_msg = (
+        f"⚡ **Fast Scanning & Executing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
         f"• **Mode:** `{mode_tag}` (`{OTC_MARTI['bal']}`)\n"
-        f"• **Stake:** `{format_money(amount)}`\n"
-        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | {snap['mom_badge']} | RSI(7): `{snap['rsi']}`\n"
-        f"⏳ *Locking momentum + EMA(5/13) + RSI(7) execution...*"
+        f"• **Stake:** `{format_money(amount)}`"
     )
     try:
-        bot.edit_message_text(analyzing_txt, cid, mid, parse_mode="Markdown")
+        bot.edit_message_text(fast_msg, cid, mid, parse_mode="Markdown")
     except Exception:
-        sent = bot.send_message(cid, analyzing_txt, parse_mode="Markdown")
+        sent = bot.send_message(cid, fast_msg, parse_mode="Markdown")
         mid = sent.message_id
 
     def _worker():
-        last_snap = qt_scan_otc_pair(pair, duration)
-        direction = last_snap["signal"]
+        snap = qt_scan_otc_pair(pair, duration, fast_exec=True)
+        direction = snap["signal"]
 
         ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration)
         if not ok:
@@ -2122,7 +2132,7 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         bot.edit_message_text(
             f"🚀 **{mode_tag} — Trade Active**\n"
             f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
-            f"• **Direction:** {dir_badge} ({last_snap['mom_badge']})\n"
+            f"• **Direction:** {dir_badge} ({snap['mom_badge']})\n"
             f"• **Expiry:** `{time_lbl}`\n"
             f"• **Stake:** `{format_money(amount)}`\n"
             f"• **Order ID:** `{trade_id}`\n"
@@ -2132,7 +2142,7 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
             parse_mode="Markdown",
         )
 
-        payout_rate = get_payout(pair)
+        payout_rate = snap["payout"] / 100.0
         status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital)
         key = qt_stats_key(cid)
 
