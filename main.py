@@ -1,3 +1,4 @@
+
 import os
 import time
 import threading
@@ -49,7 +50,7 @@ REAL_PAIRS = [
     "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD",
 ]
 OTC_PAIRS = [
-    "EURUSD-OTC", "GBPUSD-OTC","EURGBP-OTC"
+    "EURUSD-OTC", "GBPUSD-OTC",”EURGBP-OTC”
 ]
 PAIR_EMOJI = {
     "EURUSD": "🇪🇺 EUR/USD REAL", "GBPUSD": "🇬🇧 GBP/USD REAL", "EURGBP": "🇪🇺 EUR/GBP REAL",
@@ -572,14 +573,14 @@ def format_channel_pullback_signal(pair, dir_, entry_time_txt, level_idx=1, amou
     usd_amt = PRACTICE_USD_BASE * mult
     return f"""🔁 {level_name.upper()} - {pair_name}
 
-📊 {action}
-⏰ Entry: {entry_time_txt}
-💵 Stake: ₦{ngn_amt:,.0f} (${usd_amt:.0f})
-⏱️ Expiry: {expiry_min} Min
+- 📊 {action}
+- ⏰ Entry: {entry_time_txt}
+- 💵 Stake: ₦{ngn_amt:,.0f} (${usd_amt:.0f})
+- ⏱️ Expiry: {expiry_min} Min
 
-👉 Open IQ Option -> Search {pair} -> Press {action} At Entry Time.
+- 👉 Open IQ Option -> Search {pair} -> Press {action} At Entry Time.
 
-📢 @KEVINTRAILBLAZE
+- 📢 @KEVINTRAILBLAZE
 """
 
 
@@ -1701,12 +1702,499 @@ def daily_summary_loop():
         time.sleep(30)
 
 
+# =========================================================
+# QUICK TRADE MODULE (OTC ONLY • PRO SCANNER • SMART RECOVERY)
+# =========================================================
+QT_STATE = {}           # {cid: {"pair": str, "duration": int, "amount": float, "is_recovery": bool}}
+QT_LAST_OUTCOME = {}    # {(cid, bal_mode): {"status": "WIN" | "LOSS", "stake": float, "duration": int}}
+QT_RECOVERY = {}        # {(cid, bal_mode): {"active": bool, "stake": float, "duration": int}}
+QT_SESSION_STATS = {}   # {(cid, bal_mode): {"wins": int, "losses": int, "net": float}}
+
+QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
+QT_PRESETS_USD = [1, 2, 5, 10]
+QT_RECOVERY_MULT = 2.1
+QT_MAX_RECOVERY_NGN = 25000.0
+QT_MAX_RECOVERY_USD = 25.0
+
+
+def qt_is_otc(pair: str) -> bool:
+    return isinstance(pair, str) and pair.strip().upper().endswith("-OTC")
+
+
+def qt_get_otc_pool():
+    pool = [p.strip().upper() for p in OTC_PAIRS if qt_is_otc(p)]
+    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC"]
+
+
+def qt_get_presets():
+    return QT_PRESETS_NGN if is_real_mode() else QT_PRESETS_USD
+
+
+def qt_max_cap():
+    return QT_MAX_RECOVERY_NGN if is_real_mode() else QT_MAX_RECOVERY_USD
+
+
+def qt_compute_recovery(lost_stake: float) -> float:
+    raw = float(lost_stake) * QT_RECOVERY_MULT
+    capped = min(raw, qt_max_cap())
+    return round(capped, 0) if is_real_mode() else round(capped, 2)
+
+
+def qt_stats_key(cid: int):
+    sync_currency_config()
+    return (cid, OTC_MARTI["bal"])
+
+
+def qt_get_stats(cid: int) -> dict:
+    return QT_SESSION_STATS.setdefault(qt_stats_key(cid), {"wins": 0, "losses": 0, "net": 0.0})
+
+
+def qt_record_stat(cid: int, status: str, pnl: float):
+    st = qt_get_stats(cid)
+    if status == "WIN":
+        st["wins"] += 1
+        st["net"] = round(st["net"] + abs(pnl), 2)
+    elif status == "LOSS":
+        st["losses"] += 1
+        st["net"] = round(st["net"] - abs(pnl), 2)
+
+
+def qt_format_stats_bar(cid: int) -> str:
+    st = qt_get_stats(cid)
+    w, l = st["wins"], st["losses"]
+    tot = w + l
+    wr = int(round((w / tot) * 100)) if tot > 0 else 0
+    net = st["net"]
+    if net > 0:
+        net_txt = f"+{format_money(net)}"
+    elif net < 0:
+        net_txt = f"-{format_money(abs(net))}"
+    else:
+        net_txt = format_money(0)
+    return f"📈 **QT Session ({OTC_MARTI['bal']}):** `{w}W / {l}L` (`{wr}%`) • **Net:** `{net_txt}`"
+
+
+def qt_build_bar(score: int) -> str:
+    clamped = max(0, min(100, int(score)))
+    filled = round((clamped / 100) * 8)
+    return ("🟩" * filled) + ("⬜" * (8 - filled))
+
+
+def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
+    """
+    Pro Live Scanner for OTC pairs using Bollinger Bands (20, 2) + RSI (7).
+    Returns live metrics + setup score + signal ("CALL" | "PUT" | "WATCH" | "SCAN").
+    """
+    pair = pair.strip().upper()
+    payout_pct = int(round(get_payout(pair) * 100))
+    candle_size = 30 if duration_sec == 30 else 60
+
+    df = None
+    if IQ_CONNECTED or iq_reconnect():
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                raw = iq.get_candles(pair, candle_size, 50, time.time())
+            if raw and len(raw) >= 25:
+                df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
+        except Exception:
+            df = None
+
+    if df is None or len(df) < 25:
+        return {
+            "pair": pair,
+            "signal": "SCAN",
+            "rsi": 50.0,
+            "zone_emoji": "🟡",
+            "zone_label": "OTC Feed",
+            "score": 55,
+            "payout": payout_pct,
+        }
+
+    close = df["close"].astype(float)
+    r7 = float(calc_rsi(close, 7).iloc[-1])
+    sma20 = close.rolling(20).mean()
+    std20 = close.rolling(20).std().fillna(0.0)
+    upper = float((sma20 + 2.0 * std20).iloc[-1])
+    lower = float((sma20 - 2.0 * std20).iloc[-1])
+    c_now = float(close.iloc[-1])
+    c_prev = float(close.iloc[-2])
+
+    signal = "SCAN"
+    zone_emoji = "⚖️"
+    zone_label = "Mid Band"
+    score = 52
+    band_span = max(upper - lower, 1e-9)
+
+    if c_now <= lower * 1.0003:
+        zone_emoji = "🟢"
+        zone_label = "Lower BB"
+        score = min(98, int(70 + max(0.0, 35.0 - r7) * 0.85))
+        if r7 <= 28 and (c_now > c_prev or c_now > lower):
+            signal = "CALL"
+        elif r7 <= 35:
+            signal = "WATCH"
+    elif c_now >= upper * 0.9997:
+        zone_emoji = "🔴"
+        zone_label = "Upper BB"
+        score = min(98, int(70 + max(0.0, r7 - 65.0) * 0.85))
+        if r7 >= 72 and (c_now < c_prev or c_now < upper):
+            signal = "PUT"
+        elif r7 >= 65:
+            signal = "WATCH"
+    else:
+        dist_low = (c_now - lower) / band_span
+        dist_high = (upper - c_now) / band_span
+        prox = 1.0 - min(dist_low, dist_high)
+        score = max(40, min(85, int(40 + prox * 44)))
+        zone_label = "Near Low" if dist_low < dist_high else "Near High"
+
+    return {
+        "pair": pair,
+        "signal": signal,
+        "rsi": round(r7, 1),
+        "zone_emoji": zone_emoji,
+        "zone_label": zone_label,
+        "score": score,
+        "payout": payout_pct,
+    }
+
+
+def qt_scan_all_otc(duration_sec: int = 60):
+    scans = [qt_scan_otc_pair(p, duration_sec) for p in qt_get_otc_pool()]
+    scans.sort(key=lambda x: x["score"], reverse=True)
+    return scans
+
+
+def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
+    sync_currency_config()
+    header = (
+        f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({OTC_MARTI['bal']})**\n"
+        if is_recovery
+        else f"📡 **PRO LIVE SCANNER • OTC ONLY ({OTC_MARTI['bal']})**\n"
+    )
+    lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
+    for s in scans:
+        bar = qt_build_bar(s["score"])
+        badge = (
+            "🟢 CALL" if s["signal"] == "CALL"
+            else "🔴 PUT" if s["signal"] == "PUT"
+            else "⚡ READY" if s["signal"] == "WATCH"
+            else "👀 SCAN"
+        )
+        name = PAIR_EMOJI.get(s["pair"], s["pair"])
+        lines.append(
+            f"{s['zone_emoji']} **{name}** • {badge} • `{s['payout']}%`\n"
+            f"{bar} **`{s['score']}%`** | RSI(7): `{s['rsi']}` | *{s['zone_label']}*"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    return "\n".join(lines)
+
+
+def qt_new_opportunity_markup():
+    mk = types.InlineKeyboardMarkup(row_width=1)
+    mk.add(
+        types.InlineKeyboardButton("🔄 New Opportunity", callback_data="qt_start"),
+        types.InlineKeyboardButton("🧹 Reset QT Stats", callback_data="qt_reset_stats"),
+        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+    )
+    return mk
+
+
+def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int):
+    """
+    Executes an OTC scalp on the currently active wallet (REAL NGN or PRACTICE USD).
+    Uses digital spot for 30s if available, falling back to execute_iq_trade (1m).
+    Returns (ok, trade_id, is_digital, msg)
+    """
+    pair = pair.strip().upper()
+    if not qt_is_otc(pair):
+        return False, None, False, "Only -OTC pairs allowed in Quick Trade"
+    if not IQ_CONNECTED and not iq_reconnect():
+        return False, None, False, "IQ Option not connected"
+
+    sync_currency_config()
+    bal_mode = "REAL" if is_real_mode() else "PRACTICE"
+    iq_dir = "call" if str(direction).upper() == "CALL" else "put"
+
+    if duration_sec == 30 and hasattr(iq, "buy_digital_spot"):
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                iq.change_balance(bal_mode)
+                order_id = iq.buy_digital_spot(pair, float(amount), iq_dir, 1)
+            if order_id and str(order_id).lower() != "error":
+                STATS["daily_trades"] += 1
+                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount)} (30s) on {bal_mode}"
+        except Exception:
+            pass
+
+    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=60)
+    return ok, trade_id, False, msg
+
+
+def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate: float, is_digital: bool):
+    """Waits for 30s/1m scalp expiry and returns ('WIN' | 'LOSS' | 'PENDING', pnl_amount)."""
+    if not trade_id or not iq:
+        return "PENDING", 0.0
+
+    time.sleep(duration_sec + 3)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                if is_digital and hasattr(iq, "check_win_digital_v2"):
+                    done, pnl = iq.check_win_digital_v2(trade_id)
+                    if done:
+                        pnl_val = float(pnl or 0.0)
+                        if pnl_val > 0:
+                            return "WIN", round(pnl_val, 2)
+                        return "LOSS", -abs(float(stake))
+                elif hasattr(iq, "check_win_v4"):
+                    res = iq.check_win_v4(trade_id)
+                    if res is not None:
+                        if isinstance(res, tuple):
+                            st_str, profit = str(res[0]).lower(), float(res[1] or 0.0)
+                            if st_str == "win" or profit > 0:
+                                est = profit if profit > 0 else round(stake * payout_rate, 2)
+                                return "WIN", round(est, 2)
+                            if st_str == "loose" or profit < 0:
+                                return "LOSS", -abs(float(stake))
+                        elif isinstance(res, (int, float)):
+                            if res > 0:
+                                return "WIN", round(float(res), 2)
+                            if res < 0:
+                                return "LOSS", -abs(float(stake))
+        except Exception:
+            pass
+        time.sleep(2)
+    return "PENDING", 0.0
+
+
+def qt_open_scanner_screen(cid: int, mid: int, force_normal: bool = False, force_recovery: bool = False):
+    sync_currency_config()
+    scans = qt_scan_all_otc(60)
+    key = qt_stats_key(cid)
+    prev = QT_LAST_OUTCOME.get(key)
+
+    use_recovery = force_recovery or (not force_normal and prev and prev.get("status") == "LOSS")
+
+    if use_recovery:
+        lost_stake = prev.get("stake", qt_get_presets()[0]) if prev else qt_get_presets()[0]
+        rec_stake = qt_compute_recovery(lost_stake)
+        duration_sec = prev.get("duration", 30) if prev else 30
+        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
+
+        QT_RECOVERY[key] = {"active": True, "stake": rec_stake, "duration": duration_sec}
+        QT_STATE[cid] = {
+            "pair": None,
+            "duration": duration_sec,
+            "amount": rec_stake,
+            "is_recovery": True,
+        }
+
+        board = qt_render_scanner_board(cid, scans, is_recovery=True)
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(
+            *[
+                types.InlineKeyboardButton(
+                    f"🛡️ {s['pair']} ({s['score']}%)",
+                    callback_data=f"qt_rec_pair:{s['pair']}",
+                )
+                for s in scans
+            ]
+        )
+        mk.add(
+            types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_rec"),
+            types.InlineKeyboardButton("↩️ Normal Mode", callback_data="qt_rescan_norm"),
+        )
+        mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+        text = (
+            f"{board}\n"
+            f"💰 **Recovery Stake:** `{format_money(rec_stake)}` | ⏱ **Expiry:** `{time_lbl}`\n"
+            f"🎯 *Tap an OTC pair — the bot will analyze & execute automatically!*"
+        )
+        try:
+            bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=mk)
+        except Exception:
+            bot.send_message(cid, text, parse_mode="Markdown", reply_markup=mk)
+        return
+
+    QT_RECOVERY.pop(key, None)
+    QT_STATE[cid] = {"is_recovery": False}
+
+    board = qt_render_scanner_board(cid, scans, is_recovery=False)
+    mk = types.InlineKeyboardMarkup(row_width=2)
+    mk.add(
+        *[
+            types.InlineKeyboardButton(
+                f"⚡ {s['pair']} ({s['score']}%)",
+                callback_data=f"qt_pair:{s['pair']}",
+            )
+            for s in scans
+        ]
+    )
+    mk.add(
+        types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_norm"),
+        types.InlineKeyboardButton("🧹 Reset Stats", callback_data="qt_reset_stats"),
+    )
+    mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+    text = f"{board}\n👇 **Pick an OTC pair with a good setup:**"
+    try:
+        bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=mk)
+    except Exception:
+        bot.send_message(cid, text, parse_mode="Markdown", reply_markup=mk)
+
+
+def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery: bool = False):
+    state = QT_STATE.get(cid)
+    if not state or "pair" not in state or "duration" not in state:
+        bot.send_message(cid, "⚠️ Quick Trade session expired. Tap /start.")
+        return
+
+    sync_currency_config()
+    pair = state["pair"]
+    duration = state["duration"]
+    time_lbl = "30 Sec" if duration == 30 else "1 Min"
+    mode_tag = "🛡️ Smart Recovery" if is_recovery else "⚡ OTC Quick Trade"
+    snap = qt_scan_otc_pair(pair, duration)
+
+    analyzing_txt = (
+        f"🔍 **Analyzing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
+        f"• **Mode:** `{mode_tag}` (`{OTC_MARTI['bal']}`)\n"
+        f"• **Stake:** `{format_money(amount)}`\n"
+        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | RSI(7): `{snap['rsi']}`\n"
+        f"⏳ *Scanning BB(20,2) + RSI(7) entry trigger...*"
+    )
+    try:
+        bot.edit_message_text(analyzing_txt, cid, mid, parse_mode="Markdown")
+    except Exception:
+        sent = bot.send_message(cid, analyzing_txt, parse_mode="Markdown")
+        mid = sent.message_id
+
+    def _worker():
+        direction = None
+        last_snap = snap
+        for _ in range(3):
+            last_snap = qt_scan_otc_pair(pair, duration)
+            if last_snap["signal"] in ("CALL", "PUT"):
+                direction = last_snap["signal"]
+                break
+            time.sleep(1)
+
+        if not direction:
+            bot.edit_message_text(
+                f"⚠️ **OTC Setup Not Confirmed ({pair})**\n"
+                f"• **Mode:** `{mode_tag}`\n"
+                f"• **RSI(7):** `{last_snap['rsi']}` | **Zone:** `{last_snap['zone_label']}`\n"
+                f"• **Reason:** No confirmed BB(20,2) + RSI(7) reversal trigger.\n"
+                f"• {qt_format_stats_bar(cid)}",
+                cid,
+                mid,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+            QT_STATE.pop(cid, None)
+            return
+
+        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration)
+        if not ok:
+            bot.edit_message_text(
+                f"❌ **Trade Not Placed ({pair})**\n"
+                f"• **Reason:** `{exec_msg}`\n"
+                f"• {qt_format_stats_bar(cid)}",
+                cid,
+                mid,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+            QT_STATE.pop(cid, None)
+            return
+
+        dir_badge = "🟢 CALL ⬆️" if direction == "CALL" else "🔴 PUT ⬇️"
+        bot.edit_message_text(
+            f"🚀 **{mode_tag} — Trade Active**\n"
+            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"• **Direction:** {dir_badge}\n"
+            f"• **Expiry:** `{time_lbl}`\n"
+            f"• **Stake:** `{format_money(amount)}`\n"
+            f"• **Order ID:** `{trade_id}`\n"
+            f"⏳ *Waiting for expiry result...*",
+            cid,
+            mid,
+            parse_mode="Markdown",
+        )
+
+        payout_rate = get_payout(pair)
+        status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital)
+        key = qt_stats_key(cid)
+
+        if status == "WIN":
+            qt_record_stat(cid, "WIN", pnl)
+            QT_LAST_OUTCOME[key] = {"status": "WIN", "stake": amount, "duration": duration}
+            QT_RECOVERY.pop(key, None)
+            res_line = f"🏆 **Result:** `WIN` (`+{format_money(pnl)}`)"
+        elif status == "LOSS":
+            qt_record_stat(cid, "LOSS", amount)
+            QT_LAST_OUTCOME[key] = {"status": "LOSS", "stake": amount, "duration": duration}
+            res_line = f"📉 **Result:** `LOSS` (`-{format_money(amount)}`)"
+        else:
+            res_line = "⏳ **Result:** `PENDING` (Check IQ Option history)"
+
+        bot.edit_message_text(
+            f"📊 **OTC Quick Trade Result**\n"
+            f"• **Mode:** `{mode_tag}` (`{OTC_MARTI['bal']}`)\n"
+            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"• **Direction:** {dir_badge}\n"
+            f"• **Expiry:** `{time_lbl}`\n"
+            f"• **Stake:** `{format_money(amount)}`\n"
+            f"• **Order ID:** `{trade_id}`\n"
+            f"• {res_line}\n"
+            f"• {qt_format_stats_bar(cid)}",
+            cid,
+            mid,
+            parse_mode="Markdown",
+            reply_markup=qt_new_opportunity_markup(),
+        )
+        QT_STATE.pop(cid, None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def qt_custom_amount_step(m):
+    if not is_allowed(m.from_user.id):
+        return
+    cid = m.chat.id
+    raw = (m.text or "").strip().replace(",", "").replace("₦", "").replace("$", "")
+    try:
+        amt = float(raw)
+        if amt <= 0:
+            raise ValueError
+    except ValueError:
+        retry = bot.send_message(
+            cid,
+            f"⚠️ Enter a valid positive amount in **{OTC_MARTI['currency']}** (e.g. `{int(qt_get_presets()[0])}`):",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(retry, qt_custom_amount_step)
+        return
+
+    msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
+    qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
+
+
 def main_menu_keyboard():
     sync_currency_config()
     mk = types.InlineKeyboardMarkup(row_width=2)
     auto_lbl = "🤖 Auto-Trade: ON" if AUTO_TRADE_ENABLED else "🤖 Auto-Trade: OFF"
     bal_lbl = f"💼 Account: {OTC_MARTI['bal']} ({OTC_MARTI['currency']})"
     otc_lbl = "⚡ OTC: ON" if ENABLE_OTC else "⚡ OTC: OFF"
+    mk.add(
+        types.InlineKeyboardButton("⚡ Quick Trade (OTC)", callback_data="qt_start"),
+    )
     mk.add(
         types.InlineKeyboardButton(auto_lbl, callback_data="toggle_auto"),
         types.InlineKeyboardButton(bal_lbl, callback_data="toggle_bal"),
@@ -1855,6 +2343,139 @@ def on_callback(c):
         return
     cid = c.message.chat.id
     data = c.data or ""
+
+    if data in ("qt_start", "qt_rescan_norm", "qt_rescan_rec"):
+        bot.answer_callback_query(c.id, "📡 Scanning OTC feed...")
+        qt_open_scanner_screen(
+            cid,
+            c.message.message_id,
+            force_normal=(data == "qt_rescan_norm"),
+            force_recovery=(data == "qt_rescan_rec"),
+        )
+        return
+
+    if data == "qt_reset_stats":
+        QT_SESSION_STATS[qt_stats_key(cid)] = {"wins": 0, "losses": 0, "net": 0.0}
+        bot.answer_callback_query(c.id, "Session stats reset")
+        qt_open_scanner_screen(cid, c.message.message_id)
+        return
+
+    if data == "qt_home":
+        QT_STATE.pop(cid, None)
+        bot.answer_callback_query(c.id, "Main Menu")
+        bot.edit_message_text(
+            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+
+    if data.startswith("qt_pair:"):
+        pair = data.split(":", 1)[1].strip().upper()
+        if not qt_is_otc(pair):
+            bot.answer_callback_query(c.id, "OTC pairs only")
+            return
+        QT_STATE[cid] = {"pair": pair, "is_recovery": False}
+        bot.answer_callback_query(c.id)
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(
+            types.InlineKeyboardButton("⚡ 30 Sec Scalp", callback_data="qt_time:30"),
+            types.InlineKeyboardButton("🕒 1 Min Scalp", callback_data="qt_time:60"),
+        )
+        mk.add(
+            types.InlineKeyboardButton("⬅️ Back to Scanner", callback_data="qt_rescan_norm"),
+            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+        )
+        bot.edit_message_text(
+            f"⚡ **OTC Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"{qt_format_stats_bar(cid)}\n\n"
+            f"⏱ **Pick your scalping time:**",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
+        return
+
+    if data.startswith("qt_time:"):
+        duration_sec = int(data.split(":", 1)[1])
+        st = QT_STATE.get(cid)
+        if not st or "pair" not in st:
+            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
+            return
+        st["duration"] = duration_sec
+        bot.answer_callback_query(c.id)
+        sync_currency_config()
+
+        presets = qt_get_presets()
+        prev = QT_LAST_OUTCOME.get(qt_stats_key(cid))
+        ref = float(prev["stake"]) if prev and prev.get("stake") else float(presets[0])
+        turbo_15 = round(min(ref * 1.5, qt_max_cap()), 0 if is_real_mode() else 2)
+        double_20 = round(min(ref * 2.0, qt_max_cap()), 0 if is_real_mode() else 2)
+
+        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(*[types.InlineKeyboardButton(format_money(a), callback_data=f"qt_amt:{a}") for a in presets])
+        mk.add(
+            types.InlineKeyboardButton(f"🚀 Turbo 1.5x ({format_money(turbo_15)})", callback_data=f"qt_amt:{turbo_15}"),
+            types.InlineKeyboardButton(f"⚡ Double 2x ({format_money(double_20)})", callback_data=f"qt_amt:{double_20}"),
+        )
+        mk.add(
+            types.InlineKeyboardButton("✏️ Custom Amount", callback_data="qt_custom"),
+            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+        )
+        bot.edit_message_text(
+            f"💰 **Stake Selector ({OTC_MARTI['bal']} {OTC_MARTI['currency']})**\n"
+            f"• **Pair:** {PAIR_EMOJI.get(st['pair'], st['pair'])} | **Time:** `{time_lbl}`\n"
+            f"• {qt_format_stats_bar(cid)}\n\n"
+            f"Choose a preset, **Turbo / Double-Up**, or **Custom Amount**:",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
+        return
+
+    if data.startswith("qt_amt:"):
+        amt = float(data.split(":", 1)[1])
+        bot.answer_callback_query(c.id, f"Stake: {format_money(amt)}")
+        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=False)
+        return
+
+    if data == "qt_custom":
+        st = QT_STATE.get(cid)
+        if not st or "pair" not in st:
+            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
+            return
+        bot.answer_callback_query(c.id)
+        sync_currency_config()
+        msg = bot.edit_message_text(
+            f"✏️ **Custom Stake ({OTC_MARTI['currency']})**\n"
+            f"Pair: {PAIR_EMOJI.get(st['pair'], st['pair'])}\n"
+            f"Type your stake amount (e.g. `{int(qt_get_presets()[0])}`):",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(msg, qt_custom_amount_step)
+        return
+
+    if data.startswith("qt_rec_pair:"):
+        pair = data.split(":", 1)[1].strip().upper()
+        key = qt_stats_key(cid)
+        rec = QT_RECOVERY.get(key)
+        if not rec or not rec.get("active"):
+            bot.answer_callback_query(c.id, "Recovery expired")
+            qt_open_scanner_screen(cid, c.message.message_id, force_normal=True)
+            return
+        duration_sec = rec.get("duration", 30)
+        amt = rec.get("stake", qt_get_presets()[0])
+        QT_STATE[cid] = {"pair": pair, "duration": duration_sec, "amount": amt, "is_recovery": True}
+        bot.answer_callback_query(c.id, f"🛡️ Smart Recovery: {pair}")
+        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=True)
+        return
 
     if data == "toggle_auto":
         AUTO_TRADE_ENABLED = not AUTO_TRADE_ENABLED
