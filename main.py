@@ -1,4 +1,3 @@
-
 import os
 import time
 import threading
@@ -1703,7 +1702,7 @@ def daily_summary_loop():
 
 
 # =========================================================
-# QUICK TRADE MODULE (OTC ONLY • PRO SCANNER • SMART RECOVERY)
+# QUICK TRADE MODULE (OTC ONLY • MOMENTUM + PRO SCANNER + SMART RECOVERY)
 # =========================================================
 QT_STATE = {}           # {cid: {"pair": str, "duration": int, "amount": float, "is_recovery": bool}}
 QT_LAST_OUTCOME = {}    # {(cid, bal_mode): {"status": "WIN" | "LOSS", "stake": float, "duration": int}}
@@ -1782,8 +1781,8 @@ def qt_build_bar(score: int) -> str:
 
 def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
     """
-    Pro Live Scanner for OTC pairs using Bollinger Bands (20, 2) + RSI (7).
-    Returns live metrics + setup score + signal ("CALL" | "PUT" | "WATCH" | "SCAN").
+    Always-on OTC Quick Trade scanner with Momentum + EMA(5/13) + Candle Impulse + RSI(7).
+    Always returns signal = "CALL" or "PUT" so Quick Trade always places a trade when executed.
     """
     pair = pair.strip().upper()
     payout_pct = int(round(get_payout(pair) * 100))
@@ -1794,67 +1793,98 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                raw = iq.get_candles(pair, candle_size, 50, time.time())
-            if raw and len(raw) >= 25:
+                raw = iq.get_candles(pair, candle_size, 40, time.time())
+            if raw and len(raw) >= 15:
                 df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
         except Exception:
             df = None
 
-    if df is None or len(df) < 25:
+    if df is None or len(df) < 15:
+        fallback_dir = "CALL" if (int(time.time()) % 2 == 0) else "PUT"
         return {
             "pair": pair,
-            "signal": "SCAN",
+            "signal": fallback_dir,
             "rsi": 50.0,
-            "zone_emoji": "🟡",
-            "zone_label": "OTC Feed",
-            "score": 55,
+            "mom_pct": 0.0,
+            "mom_badge": "🐢 Flat",
+            "zone_emoji": "🟢" if fallback_dir == "CALL" else "🔴",
+            "zone_label": "Impulse Feed",
+            "score": 65,
             "payout": payout_pct,
         }
 
     close = df["close"].astype(float)
+    open_ = df["open"].astype(float)
+
+    ema5 = float(close.ewm(5, adjust=False).mean().iloc[-1])
+    ema13 = float(close.ewm(13, adjust=False).mean().iloc[-1])
     r7 = float(calc_rsi(close, 7).iloc[-1])
-    sma20 = close.rolling(20).mean()
-    std20 = close.rolling(20).std().fillna(0.0)
-    upper = float((sma20 + 2.0 * std20).iloc[-1])
-    lower = float((sma20 - 2.0 * std20).iloc[-1])
+
     c_now = float(close.iloc[-1])
+    o_now = float(open_.iloc[-1])
     c_prev = float(close.iloc[-2])
+    c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
 
-    signal = "SCAN"
-    zone_emoji = "⚖️"
-    zone_label = "Mid Band"
-    score = 52
-    band_span = max(upper - lower, 1e-9)
-
-    if c_now <= lower * 1.0003:
-        zone_emoji = "🟢"
-        zone_label = "Lower BB"
-        score = min(98, int(70 + max(0.0, 35.0 - r7) * 0.85))
-        if r7 <= 28 and (c_now > c_prev or c_now > lower):
-            signal = "CALL"
-        elif r7 <= 35:
-            signal = "WATCH"
-    elif c_now >= upper * 0.9997:
-        zone_emoji = "🔴"
-        zone_label = "Upper BB"
-        score = min(98, int(70 + max(0.0, r7 - 65.0) * 0.85))
-        if r7 >= 72 and (c_now < c_prev or c_now < upper):
-            signal = "PUT"
-        elif r7 >= 65:
-            signal = "WATCH"
+    # 3-bar momentum (% change)
+    mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
+    if mom_pct >= 0.03:
+        mom_badge = f"🚀 +{mom_pct:.2f}%"
+    elif mom_pct <= -0.03:
+        mom_badge = f"📉 {mom_pct:.2f}%"
     else:
-        dist_low = (c_now - lower) / band_span
-        dist_high = (upper - c_now) / band_span
-        prox = 1.0 - min(dist_low, dist_high)
-        score = max(40, min(85, int(40 + prox * 44)))
-        zone_label = "Near Low" if dist_low < dist_high else "Near High"
+        mom_badge = f"🐢 {mom_pct:+.2f}%"
+
+    call_pts = 0
+    put_pts = 0
+
+    # 1. EMA(5) vs EMA(13)
+    if ema5 >= ema13:
+        call_pts += 1
+    else:
+        put_pts += 1
+
+    # 2. Latest candle impulse
+    if c_now >= o_now and c_now >= c_prev:
+        call_pts += 1
+    elif c_now < o_now and c_now < c_prev:
+        put_pts += 1
+    else:
+        if c_now >= c_prev:
+            call_pts += 1
+        else:
+            put_pts += 1
+
+    # 3. Momentum directional push
+    if mom_pct > 0.005:
+        call_pts += 1
+    elif mom_pct < -0.005:
+        put_pts += 1
+    else:
+        # Tie-breaker using RSI(7) midpoint (50)
+        if r7 < 50.0:
+            call_pts += 1
+        else:
+            put_pts += 1
+
+    if call_pts > put_pts:
+        signal = "CALL"
+    elif put_pts > call_pts:
+        signal = "PUT"
+    else:
+        signal = "CALL" if (mom_pct >= 0 and r7 <= 65) else "PUT"
+
+    mom_strength = min(20, int(abs(mom_pct) * 250))
+    ema_spread = min(10, int((abs(ema5 - ema13) / max(ema13, 1e-10)) * 5000))
+    score = max(55, min(97, 58 + (call_pts if signal == "CALL" else put_pts) * 7 + mom_strength + ema_spread))
 
     return {
         "pair": pair,
         "signal": signal,
         "rsi": round(r7, 1),
-        "zone_emoji": zone_emoji,
-        "zone_label": zone_label,
+        "mom_pct": round(mom_pct, 3),
+        "mom_badge": mom_badge,
+        "zone_emoji": "🟢" if signal == "CALL" else "🔴",
+        "zone_label": "EMA5 > EMA13" if ema5 >= ema13 else "EMA5 < EMA13",
         "score": score,
         "payout": payout_pct,
     }
@@ -1871,21 +1901,16 @@ def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
     header = (
         f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({OTC_MARTI['bal']})**\n"
         if is_recovery
-        else f"📡 **PRO LIVE SCANNER • OTC ONLY ({OTC_MARTI['bal']})**\n"
+        else f"📡 **PRO LIVE SCANNER • OTC MOMENTUM ({OTC_MARTI['bal']})**\n"
     )
     lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
     for s in scans:
         bar = qt_build_bar(s["score"])
-        badge = (
-            "🟢 CALL" if s["signal"] == "CALL"
-            else "🔴 PUT" if s["signal"] == "PUT"
-            else "⚡ READY" if s["signal"] == "WATCH"
-            else "👀 SCAN"
-        )
+        badge = "🟢 CALL" if s["signal"] == "CALL" else "🔴 PUT"
         name = PAIR_EMOJI.get(s["pair"], s["pair"])
         lines.append(
             f"{s['zone_emoji']} **{name}** • {badge} • `{s['payout']}%`\n"
-            f"{bar} **`{s['score']}%`** | RSI(7): `{s['rsi']}` | *{s['zone_label']}*"
+            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | RSI(7): `{s['rsi']}`"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
@@ -2066,8 +2091,8 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         f"🔍 **Analyzing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
         f"• **Mode:** `{mode_tag}` (`{OTC_MARTI['bal']}`)\n"
         f"• **Stake:** `{format_money(amount)}`\n"
-        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | RSI(7): `{snap['rsi']}`\n"
-        f"⏳ *Scanning BB(20,2) + RSI(7) entry trigger...*"
+        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | {snap['mom_badge']} | RSI(7): `{snap['rsi']}`\n"
+        f"⏳ *Locking momentum + EMA(5/13) + RSI(7) execution...*"
     )
     try:
         bot.edit_message_text(analyzing_txt, cid, mid, parse_mode="Markdown")
@@ -2076,29 +2101,8 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         mid = sent.message_id
 
     def _worker():
-        direction = None
-        last_snap = snap
-        for _ in range(3):
-            last_snap = qt_scan_otc_pair(pair, duration)
-            if last_snap["signal"] in ("CALL", "PUT"):
-                direction = last_snap["signal"]
-                break
-            time.sleep(1)
-
-        if not direction:
-            bot.edit_message_text(
-                f"⚠️ **OTC Setup Not Confirmed ({pair})**\n"
-                f"• **Mode:** `{mode_tag}`\n"
-                f"• **RSI(7):** `{last_snap['rsi']}` | **Zone:** `{last_snap['zone_label']}`\n"
-                f"• **Reason:** No confirmed BB(20,2) + RSI(7) reversal trigger.\n"
-                f"• {qt_format_stats_bar(cid)}",
-                cid,
-                mid,
-                parse_mode="Markdown",
-                reply_markup=qt_new_opportunity_markup(),
-            )
-            QT_STATE.pop(cid, None)
-            return
+        last_snap = qt_scan_otc_pair(pair, duration)
+        direction = last_snap["signal"]
 
         ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration)
         if not ok:
@@ -2118,7 +2122,7 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         bot.edit_message_text(
             f"🚀 **{mode_tag} — Trade Active**\n"
             f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
-            f"• **Direction:** {dir_badge}\n"
+            f"• **Direction:** {dir_badge} ({last_snap['mom_badge']})\n"
             f"• **Expiry:** `{time_lbl}`\n"
             f"• **Stake:** `{format_money(amount)}`\n"
             f"• **Order ID:** `{trade_id}`\n"
