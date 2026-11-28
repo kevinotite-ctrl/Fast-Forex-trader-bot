@@ -1702,7 +1702,7 @@ def daily_summary_loop():
 
 
 # =========================================================
-# QUICK TRADE MODULE (OTC ONLY • FAST SCANNER • SMART RECOVERY)
+# QUICK TRADE MODULE (OTC ONLY • MOMENTUM + SAFE RSI ONLY)
 # =========================================================
 QT_STATE = {}           # {cid: {"pair": str, "duration": int, "amount": float, "is_recovery": bool}}
 QT_LAST_OUTCOME = {}    # {(cid, bal_mode): {"status": "WIN" | "LOSS", "stake": float, "duration": int}}
@@ -1794,8 +1794,8 @@ def qt_build_bar(score: int) -> str:
 
 def qt_scan_otc_pair(pair: str, duration_sec: int = 60, fast_exec: bool = False) -> dict:
     """
-    Fast always-on OTC Quick Trade scanner with Momentum + EMA(5/13) + Candle Impulse + RSI(7).
-    Always returns signal = "CALL" or "PUT" so Quick Trade always places a trade when executed.
+    OTC Quick Trade scanner using ONLY Momentum (3-bar) + Safe RSI(7).
+    Always returns signal = 'CALL' or 'PUT'.
     """
     pair = pair.strip().upper()
     if fast_exec:
@@ -1804,7 +1804,7 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, fast_exec: bool = False)
         payout_pct = int(round(get_payout(pair) * 100))
 
     candle_size = 30 if duration_sec == 30 else 60
-    candle_count = 20 if fast_exec else 35
+    candle_count = 16 if fast_exec else 30
 
     df = None
     if _qt_ensure_iq_fast():
@@ -1812,83 +1812,60 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, fast_exec: bool = False)
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
                 raw = iq.get_candles(pair, candle_size, candle_count, time.time())
-            if raw and len(raw) >= 14:
+            if raw and len(raw) >= 10:
                 df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
         except Exception:
             df = None
 
-    if df is None or len(df) < 14:
+    if df is None or len(df) < 10:
         fallback_dir = "CALL" if (int(time.time()) % 2 == 0) else "PUT"
         return {
             "pair": pair,
             "signal": fallback_dir,
             "rsi": 50.0,
             "mom_pct": 0.0,
-            "mom_badge": "🐢 Flat",
+            "mom_badge": "🐢 0.00%",
             "zone_emoji": "🟢" if fallback_dir == "CALL" else "🔴",
-            "zone_label": "Impulse Feed",
+            "zone_label": "Safe RSI",
             "score": 65,
             "payout": payout_pct,
         }
 
     close = df["close"].astype(float)
-    open_ = df["open"].astype(float)
-
-    ema5 = float(close.ewm(5, adjust=False).mean().iloc[-1])
-    ema13 = float(close.ewm(13, adjust=False).mean().iloc[-1])
     r7 = float(calc_rsi(close, 7).iloc[-1])
 
     c_now = float(close.iloc[-1])
-    o_now = float(open_.iloc[-1])
-    c_prev = float(close.iloc[-2])
-    c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
-
+    c_3bar = float(close.iloc[-4]) if len(close) >= 4 else float(close.iloc[0])
     mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
-    if mom_pct >= 0.03:
+
+    if mom_pct >= 0.02:
         mom_badge = f"🚀 +{mom_pct:.2f}%"
-    elif mom_pct <= -0.03:
+    elif mom_pct <= -0.02:
         mom_badge = f"📉 {mom_pct:.2f}%"
     else:
         mom_badge = f"🐢 {mom_pct:+.2f}%"
 
-    call_pts = 0
-    put_pts = 0
+    safe_rsi = 25.0 <= r7 <= 75.0
 
-    if ema5 >= ema13:
-        call_pts += 1
-    else:
-        put_pts += 1
-
-    if c_now >= o_now and c_now >= c_prev:
-        call_pts += 1
-    elif c_now < o_now and c_now < c_prev:
-        put_pts += 1
-    else:
-        if c_now >= c_prev:
-            call_pts += 1
-        else:
-            put_pts += 1
-
-    if mom_pct > 0.005:
-        call_pts += 1
-    elif mom_pct < -0.005:
-        put_pts += 1
-    else:
-        if r7 < 50.0:
-            call_pts += 1
-        else:
-            put_pts += 1
-
-    if call_pts > put_pts:
+    if mom_pct > 0 and r7 <= 75.0:
         signal = "CALL"
-    elif put_pts > call_pts:
+    elif mom_pct < 0 and r7 >= 25.0:
         signal = "PUT"
+    elif r7 > 75.0:
+        signal = "PUT"
+    elif r7 < 25.0:
+        signal = "CALL"
     else:
-        signal = "CALL" if (mom_pct >= 0 and r7 <= 65) else "PUT"
+        signal = "CALL" if r7 < 50.0 else "PUT"
 
-    mom_strength = min(20, int(abs(mom_pct) * 250))
-    ema_spread = min(10, int((abs(ema5 - ema13) / max(ema13, 1e-10)) * 5000))
-    score = max(55, min(97, 58 + (call_pts if signal == "CALL" else put_pts) * 7 + mom_strength + ema_spread))
+    mom_pts = min(25, int(abs(mom_pct) * 300))
+    if signal == "CALL":
+        rsi_pts = 15 if 35.0 <= r7 <= 70.0 else (8 if safe_rsi else 0)
+    else:
+        rsi_pts = 15 if 30.0 <= r7 <= 65.0 else (8 if safe_rsi else 0)
+
+    score = max(55, min(96, 55 + mom_pts + rsi_pts))
+    zone_label = f"Safe RSI ({r7:.1f})" if safe_rsi else f"Extreme RSI ({r7:.1f})"
 
     return {
         "pair": pair,
@@ -1897,7 +1874,7 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, fast_exec: bool = False)
         "mom_pct": round(mom_pct, 3),
         "mom_badge": mom_badge,
         "zone_emoji": "🟢" if signal == "CALL" else "🔴",
-        "zone_label": "EMA5 > EMA13" if ema5 >= ema13 else "EMA5 < EMA13",
+        "zone_label": zone_label,
         "score": score,
         "payout": payout_pct,
     }
@@ -1914,7 +1891,7 @@ def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
     header = (
         f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({OTC_MARTI['bal']})**\n"
         if is_recovery
-        else f"📡 **PRO LIVE SCANNER • OTC MOMENTUM ({OTC_MARTI['bal']})**\n"
+        else f"📡 **PRO LIVE SCANNER • OTC MOMENTUM + SAFE RSI ({OTC_MARTI['bal']})**\n"
     )
     lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
     for s in scans:
@@ -1941,9 +1918,7 @@ def qt_new_opportunity_markup():
 
 def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int):
     """
-    Executes an OTC scalp on the currently active wallet (REAL NGN or PRACTICE USD).
-    Uses digital spot for 30s if available, falling back to execute_iq_trade (1m).
-    Returns (ok, trade_id, is_digital, msg)
+    Executes an OTC trade on the active wallet (REAL NGN or PRACTICE USD).
     """
     pair = pair.strip().upper()
     if not qt_is_otc(pair):
