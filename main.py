@@ -2531,8 +2531,8 @@ class OTCMarathonSession:
 
     def run(self):
         begin_trading_session()
-        tp_target = self.start_balance * (1.0 + self.cfg["tp_pct"])
-        sl_target = self.start_balance * (1.0 - self.cfg["sl_pct"])
+        tp_target = self.start_balance * (6.0 + self.cfg["tp_pct"])
+        sl_target = self.start_balance * (4.0 - self.cfg["sl_pct"])
         session_completed = False
 
         try:
