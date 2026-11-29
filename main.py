@@ -130,6 +130,16 @@ SIGNAL_LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
 IQ_CONNECTED = False
 iq = None
+
+# Multi-account storage:
+# user_accounts[chat_id] = {
+#     "active": "email@example.com",
+#     "accounts": {
+#         "email@example.com": {"api": <IQ_Option>, "mode": "PRACTICE", "password": "..."}
+#     }
+# }
+user_accounts = {}
+
 PAYOUT_CACHE = {}
 PAYOUT_TIME = 0.0
 OTC_SESSION_RESULTS = []
@@ -261,7 +271,9 @@ def get_mode_text():
     sess = "REAL SIGNAL (7AM-8PM)" if is_real_hours() else "OUTSIDE REAL HOURS (7AM-8PM)"
     rest_rem = int(get_rest_remaining())
     rest_txt = f" | REST {rest_rem}s" if rest_rem > 0 else ""
-    return f"{mode} | {otc_txt} | {bal} | {sess}{rest_txt}"
+    acc_email = get_active_email(OWNER_ID)
+    acc_txt = f" | ACC: {acc_email}" if acc_email else ""
+    return f"{mode} | {otc_txt} | {bal} | {sess}{rest_txt}{acc_txt}"
 
 
 def check_and_reset_new_day():
@@ -757,6 +769,9 @@ Drop 🔥 In The Comments If You Are Ready!
 """
 
 
+# =========================================================
+# MULTI-ACCOUNT & IQ OPTION CONNECTION MANAGEMENT
+# =========================================================
 def _configure_proxy(api_client):
     proxy = os.getenv("PROXY_URL")
     if not proxy:
@@ -772,6 +787,95 @@ def _configure_proxy(api_client):
         pass
 
 
+def _connect_iq_client(email: str, password: str, mode: str = "PRACTICE"):
+    from iqoptionapi.stable_api import IQ_Option
+    client = IQ_Option(email, password)
+    _configure_proxy(client)
+    ok, reason = client.connect()
+    connected = bool(ok) or bool(client.check_connect())
+    if connected:
+        try:
+            client.change_balance(mode)
+        except Exception:
+            pass
+        return True, client, "Connected"
+    return False, None, str(reason or "Connection failed")
+
+
+def get_active_email(cid: int):
+    ud = user_accounts.get(cid)
+    if not ud or not ud.get("active"):
+        return None
+    if ud["active"] in ud.get("accounts", {}):
+        return ud["active"]
+    return None
+
+
+def get_active_client(cid: int = OWNER_ID):
+    """Returns active IQ_Option client for cid (or global fallback `iq`), reconnecting if needed."""
+    global iq, IQ_CONNECTED
+    ud = user_accounts.get(cid)
+    active_email = ud.get("active") if ud else None
+
+    if ud and active_email and active_email in ud.get("accounts", {}):
+        acc = ud["accounts"][active_email]
+        client = acc.get("api")
+        if client is not None:
+            try:
+                if client.check_connect():
+                    iq = client
+                    IQ_CONNECTED = True
+                    return client
+            except Exception:
+                pass
+            # Reconnect this specific account
+            pwd = acc.get("password")
+            mode = acc.get("mode", OTC_MARTI["bal"])
+            if pwd:
+                ok, new_client, _ = _connect_iq_client(active_email, pwd, mode)
+                if ok and new_client:
+                    acc["api"] = new_client
+                    iq = new_client
+                    IQ_CONNECTED = True
+                    return new_client
+
+    if iq is not None:
+        try:
+            if iq.check_connect():
+                IQ_CONNECTED = True
+                return iq
+        except Exception:
+            pass
+
+    if iq_reconnect():
+        return iq
+    return None
+
+
+def save_user_account(cid: int, email: str, password: str, client, mode: str = None):
+    global iq, IQ_CONNECTED
+    sync_currency_config()
+    chosen_mode = mode or OTC_MARTI["bal"]
+    if cid not in user_accounts:
+        user_accounts[cid] = {"active": email, "accounts": {}}
+    user_accounts[cid]["accounts"][email] = {
+        "api": client,
+        "mode": chosen_mode,
+        "password": password,
+    }
+    user_accounts[cid]["active"] = email
+    iq = client
+    IQ_CONNECTED = True
+    try:
+        client.change_balance(chosen_mode)
+        time.sleep(0.3)
+        bal = float(client.get_balance() or 0.0)
+        STATS["real_balance"] = bal
+        STATS["balance"] = bal
+    except Exception:
+        pass
+
+
 def background_iq():
     global iq, IQ_CONNECTED
     time.sleep(3)
@@ -782,26 +886,14 @@ def background_iq():
         return
     for _ in range(10):
         try:
-            from iqoptionapi.stable_api import IQ_Option
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                client = IQ_Option(email, pwd)
-                _configure_proxy(client)
-                client.connect()
-                connected = bool(client.check_connect())
-                if connected:
-                    iq = client
-                    IQ_CONNECTED = True
-                    try:
-                        sync_currency_config()
-                        iq.change_balance(OTC_MARTI["bal"])
-                        time.sleep(1)
-                        bal = float(iq.get_balance() or 0.0)
-                        STATS["real_balance"] = bal
-                        STATS["balance"] = bal
-                        print(f"[IQ] SUCCESS {format_money(bal)} ({OTC_MARTI['bal']})")
-                    except Exception:
-                        pass
+                sync_currency_config()
+                ok, client, _ = _connect_iq_client(email, pwd, OTC_MARTI["bal"])
+                if ok and client:
+                    save_user_account(OWNER_ID, email, pwd, client, OTC_MARTI["bal"])
+                    bal = float(client.get_balance() or 0.0)
+                    print(f"[IQ] SUCCESS {format_money(bal)} ({OTC_MARTI['bal']}) [{email}]")
                     return
             IQ_CONNECTED = False
             time.sleep(8)
@@ -813,29 +905,42 @@ def background_iq():
 
 def iq_reconnect():
     global iq, IQ_CONNECTED
+    ud = user_accounts.get(OWNER_ID)
+    active_email = ud.get("active") if ud else None
+    if ud and active_email and active_email in ud.get("accounts", {}):
+        acc = ud["accounts"][active_email]
+        pwd = acc.get("password")
+        mode = acc.get("mode", OTC_MARTI["bal"])
+        if pwd:
+            try:
+                with IQ_LOCK:
+                    logging.disable(logging.CRITICAL)
+                    ok, client, _ = _connect_iq_client(active_email, pwd, mode)
+                    if ok and client:
+                        acc["api"] = client
+                        iq = client
+                        IQ_CONNECTED = True
+                        bal = float(client.get_balance() or 0.0)
+                        STATS["real_balance"] = bal
+                        STATS["balance"] = bal
+                        return True
+            except Exception:
+                pass
+
     email = os.getenv("IQ_EMAIL")
     pwd = os.getenv("IQ_PASS")
     if not email or not pwd:
         return False
     try:
-        from iqoptionapi.stable_api import IQ_Option
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            client = IQ_Option(email, pwd)
-            _configure_proxy(client)
-            client.connect()
-            connected = bool(client.check_connect())
-            if connected:
-                iq = client
-                IQ_CONNECTED = True
-                try:
-                    sync_currency_config()
-                    iq.change_balance(OTC_MARTI["bal"])
-                    bal = float(iq.get_balance() or 0.0)
-                    STATS["real_balance"] = bal
-                    STATS["balance"] = bal
-                except Exception:
-                    pass
+            sync_currency_config()
+            ok, client, _ = _connect_iq_client(email, pwd, OTC_MARTI["bal"])
+            if ok and client:
+                save_user_account(OWNER_ID, email, pwd, client, OTC_MARTI["bal"])
+                bal = float(client.get_balance() or 0.0)
+                STATS["real_balance"] = bal
+                STATS["balance"] = bal
                 return True
         IQ_CONNECTED = False
         return False
@@ -844,19 +949,25 @@ def iq_reconnect():
         return False
 
 
-def set_account_balance_mode(bal_type):
+def set_account_balance_mode(bal_type, cid: int = OWNER_ID):
     bal_type = "REAL" if str(bal_type).upper() == "REAL" else "PRACTICE"
     OTC_MARTI["bal"] = bal_type
     OTC_MARTI["loss_streak"] = 0
     sync_currency_config()
-    if not IQ_CONNECTED and not iq_reconnect():
+    ud = user_accounts.get(cid)
+    active_email = ud.get("active") if ud else None
+    if ud and active_email and active_email in ud.get("accounts", {}):
+        ud["accounts"][active_email]["mode"] = bal_type
+
+    client = get_active_client(cid)
+    if not client:
         return False, 0.0
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            iq.change_balance(bal_type)
+            client.change_balance(bal_type)
             time.sleep(0.4)
-            bal = float(iq.get_balance() or 0.0)
+            bal = float(client.get_balance() or 0.0)
             STATS["real_balance"] = bal
             STATS["balance"] = bal
             return True, bal
@@ -864,15 +975,16 @@ def set_account_balance_mode(bal_type):
         return False, 0.0
 
 
-def get_real_balance(bal_type=None):
+def get_real_balance(bal_type=None, cid: int = OWNER_ID):
     target = bal_type or OTC_MARTI["bal"]
-    if not IQ_CONNECTED and not iq_reconnect():
+    client = get_active_client(cid)
+    if not client:
         return STATS.get("real_balance", 0.0)
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            iq.change_balance(target)
-            bal = float(iq.get_balance() or 0.0)
+            client.change_balance(target)
+            bal = float(client.get_balance() or 0.0)
             STATS["real_balance"] = bal
             STATS["balance"] = bal
             return bal
@@ -884,12 +996,13 @@ def get_payout(pair):
     global PAYOUT_CACHE, PAYOUT_TIME
     if time.time() - PAYOUT_TIME < 60 and pair in PAYOUT_CACHE:
         return PAYOUT_CACHE[pair]
-    if not IQ_CONNECTED and not iq_reconnect():
+    client = get_active_client(OWNER_ID)
+    if not client:
         return PAYOUT_CACHE.get(pair, 0.85)
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            all_p = iq.get_all_profit()
+            all_p = client.get_all_profit()
         if isinstance(all_p, dict) and pair in all_p:
             for k in ["turbo", "blitz", "binary"]:
                 if k in all_p[pair]:
@@ -905,7 +1018,8 @@ def get_payout(pair):
 
 
 def get_candles(pair, size=60, count=100):
-    if not IQ_CONNECTED and not iq_reconnect():
+    client = get_active_client(OWNER_ID)
+    if not client:
         return None
     if pair not in REAL_PAIRS and pair not in OTC_PAIRS:
         return None
@@ -913,7 +1027,7 @@ def get_candles(pair, size=60, count=100):
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                c = iq.get_candles(pair, size, count, time.time())
+                c = client.get_candles(pair, size, count, time.time())
             if c and len(c) > 30:
                 return pd.DataFrame(sorted(c, key=lambda x: x["from"]))
             time.sleep(0.4)
@@ -1257,8 +1371,9 @@ def legit_live_scan(cid, mid, pair):
         time.sleep(delay)
 
 
-def execute_iq_trade(pair, direction, amount, expiry_sec=120):
-    if not IQ_CONNECTED and not iq_reconnect():
+def execute_iq_trade(pair, direction, amount, expiry_sec=120, cid: int = OWNER_ID):
+    client = get_active_client(cid)
+    if not client:
         return False, None, "IQ Option not connected"
     sync_currency_config()
     bal_mode = "REAL" if is_real_mode() else "PRACTICE"
@@ -1267,42 +1382,68 @@ def execute_iq_trade(pair, direction, amount, expiry_sec=120):
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            iq.change_balance(bal_mode)
-            ok, trade_id = iq.buy(float(amount), pair, iq_dir, expiry_min)
+            client.change_balance(bal_mode)
+            ok, trade_id = client.buy(float(amount), pair, iq_dir, expiry_min)
             if ok and trade_id:
                 STATS["daily_trades"] += 1
         if ok and trade_id:
-            return True, trade_id, f"Placed {iq_dir.upper()} {format_money(amount)} ({expiry_min}m) on {bal_mode}"
+            acc_lbl = get_active_email(cid) or bal_mode
+            return True, trade_id, f"Placed {iq_dir.upper()} {format_money(amount)} ({expiry_min}m) on {acc_lbl}"
         return False, None, f"Order rejected by IQ Option ({trade_id})"
     except Exception as e:
         return False, None, f"Trade error: {e}"
 
 
-def wait_for_iq_result(trade_id, expiry_sec=120):
-    if not trade_id or not iq:
+def _parse_win_response(res, stake: float, payout_rate: float):
+    """Normalizes IQ Option win-check responses into ('WIN' | 'LOSS' | None, pnl)."""
+    if res is None:
+        return None, 0.0
+
+    if isinstance(res, tuple):
+        st_str = str(res[0] or "").strip().lower()
+        profit = float(res[1] or 0.0)
+        if st_str in ("win", "won") or profit > 0:
+            pnl = profit if profit > 0 else round(float(stake) * float(payout_rate), 2)
+            return "WIN", round(pnl, 2)
+        if st_str in ("loose", "loss", "lost") or profit < 0:
+            return "LOSS", -abs(float(stake))
+        if st_str in ("equal", "draw", "refund"):
+            return "WIN", 0.0
+        return None, 0.0
+
+    if isinstance(res, (int, float)):
+        val = float(res)
+        if val > 0:
+            return "WIN", round(val, 2)
+        if val < 0:
+            return "LOSS", -abs(float(stake))
+        return None, 0.0
+
+    return None, 0.0
+
+
+def wait_for_iq_result(trade_id, expiry_sec=120, cid: int = OWNER_ID):
+    if not trade_id:
         return None
     time.sleep(min(expiry_sec + 5, 310))
-    deadline = time.time() + 45
+    deadline = time.time() + 90
     while time.time() < deadline:
+        client = get_active_client(cid)
+        if not client:
+            time.sleep(2)
+            continue
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                if hasattr(iq, "check_win_v4"):
-                    res = iq.check_win_v4(trade_id)
-                    if res is not None:
-                        if isinstance(res, tuple):
-                            win_status, profit = res[0], float(res[1] or 0.0)
-                            if str(win_status).lower() == "win" or profit > 0:
-                                return True
-                            if str(win_status).lower() == "loose" or profit < 0:
-                                return False
-                        elif isinstance(res, (int, float)):
-                            if res > 0:
-                                return True
-                            if res < 0:
-                                return False
-                if hasattr(iq, "check_win_v3"):
-                    profit = iq.check_win_v3(trade_id)
+                if hasattr(client, "check_win_v4"):
+                    res = client.check_win_v4(trade_id)
+                    status, _ = _parse_win_response(res, 1.0, 0.85)
+                    if status == "WIN":
+                        return True
+                    if status == "LOSS":
+                        return False
+                if hasattr(client, "check_win_v3"):
+                    profit = client.check_win_v3(trade_id)
                     if profit is not None and float(profit) != 0.0:
                         return float(profit) > 0
         except Exception:
@@ -1399,13 +1540,13 @@ def pullback_scanner_loop(cid, pair, orig_dir, expiry_sec=120, auto_execute=Fals
                     f"🔁 **{lvl_name} Pullback Triggered ({pair})**\n📍 {info}\n💵 Placing auto stake **{format_money(stake)}** ({orig_dir})...",
                     parse_mode="Markdown"
                 )
-                ok, trade_id, msg = execute_iq_trade(pair, orig_dir, stake, expiry_sec=expiry_sec)
+                ok, trade_id, msg = execute_iq_trade(pair, orig_dir, stake, expiry_sec=expiry_sec, cid=cid)
                 if not ok:
                     bot.send_message(cid, f"⚠️ Auto-trade failed on {lvl_name}: {msg}")
                     time.sleep(15)
                     continue
 
-                won = wait_for_iq_result(trade_id, expiry_sec=expiry_sec)
+                won = wait_for_iq_result(trade_id, expiry_sec=expiry_sec, cid=cid)
                 if won is True:
                     record_brain(pair, True, ACTIVE_SIGNAL.get("conf", 88), ACTIVE_SIGNAL.get("rsi", 50), ACTIVE_SIGNAL.get("adx", 30))
                     STATS["wins"] += 1
@@ -1482,13 +1623,13 @@ def run_auto_otc_trade(cid, pair, dir_, expiry=120, conf=88.0, rsi=50.0, adx=30.
         f"💵 Stake: **{format_money(stake)}** | ⏱️ Expiry: {max(1, expiry // 60)}m",
         parse_mode="Markdown"
     )
-    ok, trade_id, msg = execute_iq_trade(pair, dir_, stake, expiry_sec=expiry)
+    ok, trade_id, msg = execute_iq_trade(pair, dir_, stake, expiry_sec=expiry, cid=cid)
     if not ok:
         finish_trading_session_and_rest(POST_SESSION_REST_SEC)
         bot.send_message(cid, f"⚠️ Auto-trade aborted on {pair}: {msg}\n⏳ Resting **3 minutes** before next scan.")
         return
     bot.send_message(cid, f"🚀 {msg} (ID: `{trade_id}`)", parse_mode="Markdown")
-    won = wait_for_iq_result(trade_id, expiry_sec=expiry)
+    won = wait_for_iq_result(trade_id, expiry_sec=expiry, cid=cid)
     if won is True:
         record_brain(pair, True, conf, rsi, adx)
         STATS["wins"] += 1
@@ -1780,20 +1921,17 @@ def qt_build_bar(score: int) -> str:
 
 
 def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
-    """
-    Always-on OTC Quick Trade scanner with Momentum + EMA(5/13) + Candle Impulse + RSI(7).
-    Always returns signal = "CALL" or "PUT" so Quick Trade always places a trade when executed.
-    """
     pair = pair.strip().upper()
     payout_pct = int(round(get_payout(pair) * 100))
     candle_size = 30 if duration_sec == 30 else 60
 
     df = None
-    if IQ_CONNECTED or iq_reconnect():
+    client = get_active_client(OWNER_ID)
+    if client:
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                raw = iq.get_candles(pair, candle_size, 40, time.time())
+                raw = client.get_candles(pair, candle_size, 40, time.time())
             if raw and len(raw) >= 15:
                 df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
         except Exception:
@@ -1825,7 +1963,6 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
     c_prev = float(close.iloc[-2])
     c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
 
-    # 3-bar momentum (% change)
     mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
     if mom_pct >= 0.03:
         mom_badge = f"🚀 +{mom_pct:.2f}%"
@@ -1837,13 +1974,11 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
     call_pts = 0
     put_pts = 0
 
-    # 1. EMA(5) vs EMA(13)
     if ema5 >= ema13:
         call_pts += 1
     else:
         put_pts += 1
 
-    # 2. Latest candle impulse
     if c_now >= o_now and c_now >= c_prev:
         call_pts += 1
     elif c_now < o_now and c_now < c_prev:
@@ -1854,13 +1989,11 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60) -> dict:
         else:
             put_pts += 1
 
-    # 3. Momentum directional push
     if mom_pct > 0.005:
         call_pts += 1
     elif mom_pct < -0.005:
         put_pts += 1
     else:
-        # Tie-breaker using RSI(7) midpoint (50)
         if r7 < 50.0:
             call_pts += 1
         else:
@@ -1926,75 +2059,96 @@ def qt_new_opportunity_markup():
     return mk
 
 
-def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int):
-    """
-    Executes an OTC scalp on the currently active wallet (REAL NGN or PRACTICE USD).
-    Uses digital spot for 30s if available, falling back to execute_iq_trade (1m).
-    Returns (ok, trade_id, is_digital, msg)
-    """
+def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int, cid: int = OWNER_ID):
     pair = pair.strip().upper()
     if not qt_is_otc(pair):
         return False, None, False, "Only -OTC pairs allowed in Quick Trade"
-    if not IQ_CONNECTED and not iq_reconnect():
+    client = get_active_client(cid)
+    if not client:
         return False, None, False, "IQ Option not connected"
 
     sync_currency_config()
     bal_mode = "REAL" if is_real_mode() else "PRACTICE"
     iq_dir = "call" if str(direction).upper() == "CALL" else "put"
 
-    if duration_sec == 30 and hasattr(iq, "buy_digital_spot"):
+    if duration_sec == 30 and hasattr(client, "buy_digital_spot"):
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                iq.change_balance(bal_mode)
-                order_id = iq.buy_digital_spot(pair, float(amount), iq_dir, 1)
+                client.change_balance(bal_mode)
+                order_id = client.buy_digital_spot(pair, float(amount), iq_dir, 1)
             if order_id and str(order_id).lower() != "error":
                 STATS["daily_trades"] += 1
-                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount)} (30s) on {bal_mode}"
+                acc_lbl = get_active_email(cid) or bal_mode
+                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount)} (30s) on {acc_lbl}"
         except Exception:
             pass
 
-    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=60)
+    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=60, cid=cid)
     return ok, trade_id, False, msg
 
 
-def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate: float, is_digital: bool):
-    """Waits for 30s/1m scalp expiry and returns ('WIN' | 'LOSS' | 'PENDING', pnl_amount)."""
-    if not trade_id or not iq:
-        return "PENDING", 0.0
+def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate: float, is_digital: bool, cid: int = OWNER_ID, max_wait_sec: int = 240):
+    """
+    Keeps polling IQ Option until WIN or LOSS is resolved (up to max_wait_sec).
+    Reconnects automatically if the socket drops while waiting.
+    """
+    if not trade_id:
+        return "LOSS", -abs(float(stake))
 
-    time.sleep(duration_sec + 3)
-    deadline = time.time() + 30
-    while time.time() < deadline:
+    time.sleep(max(5, int(duration_sec)) + 2)
+    start_ts = time.time()
+    poll_interval = 2.0
+
+    while (time.time() - start_ts) < max_wait_sec:
+        client = get_active_client(cid)
+        if not client:
+            time.sleep(2.0)
+            continue
+
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                if is_digital and hasattr(iq, "check_win_digital_v2"):
-                    done, pnl = iq.check_win_digital_v2(trade_id)
+
+                if is_digital and hasattr(client, "check_win_digital_v2"):
+                    done, pnl = client.check_win_digital_v2(trade_id)
                     if done:
                         pnl_val = float(pnl or 0.0)
                         if pnl_val > 0:
                             return "WIN", round(pnl_val, 2)
                         return "LOSS", -abs(float(stake))
-                elif hasattr(iq, "check_win_v4"):
-                    res = iq.check_win_v4(trade_id)
-                    if res is not None:
-                        if isinstance(res, tuple):
-                            st_str, profit = str(res[0]).lower(), float(res[1] or 0.0)
-                            if st_str == "win" or profit > 0:
-                                est = profit if profit > 0 else round(stake * payout_rate, 2)
-                                return "WIN", round(est, 2)
-                            if st_str == "loose" or profit < 0:
-                                return "LOSS", -abs(float(stake))
-                        elif isinstance(res, (int, float)):
-                            if res > 0:
-                                return "WIN", round(float(res), 2)
-                            if res < 0:
-                                return "LOSS", -abs(float(stake))
+
+                if hasattr(client, "check_win_v4"):
+                    res = client.check_win_v4(trade_id)
+                    status, pnl = _parse_win_response(res, stake, payout_rate)
+                    if status in ("WIN", "LOSS"):
+                        return status, pnl
+
+                if hasattr(client, "check_win_v3"):
+                    profit = client.check_win_v3(trade_id)
+                    if profit is not None:
+                        p_val = float(profit)
+                        if p_val > 0:
+                            return "WIN", round(p_val, 2)
+                        if p_val < 0:
+                            return "LOSS", -abs(float(stake))
+
         except Exception:
             pass
-        time.sleep(2)
-    return "PENDING", 0.0
+
+        time.sleep(poll_interval)
+        if time.time() - start_ts > 45:
+            poll_interval = 3.0
+
+    try:
+        curr_bal = get_real_balance(cid=cid)
+        prev_bal = STATS.get("real_balance", curr_bal)
+        if curr_bal > prev_bal + 0.01:
+            return "WIN", round(curr_bal - prev_bal, 2)
+    except Exception:
+        pass
+
+    return "LOSS", -abs(float(stake))
 
 
 def qt_open_scanner_screen(cid: int, mid: int, force_normal: bool = False, force_recovery: bool = False):
@@ -2104,7 +2258,7 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         last_snap = qt_scan_otc_pair(pair, duration)
         direction = last_snap["signal"]
 
-        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration)
+        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration, cid=cid)
         if not ok:
             bot.edit_message_text(
                 f"❌ **Trade Not Placed ({pair})**\n"
@@ -2133,7 +2287,7 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
         )
 
         payout_rate = get_payout(pair)
-        status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital)
+        status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital, cid=cid)
         key = qt_stats_key(cid)
 
         if status == "WIN":
@@ -2141,12 +2295,10 @@ def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery:
             QT_LAST_OUTCOME[key] = {"status": "WIN", "stake": amount, "duration": duration}
             QT_RECOVERY.pop(key, None)
             res_line = f"🏆 **Result:** `WIN` (`+{format_money(pnl)}`)"
-        elif status == "LOSS":
+        else:
             qt_record_stat(cid, "LOSS", amount)
             QT_LAST_OUTCOME[key] = {"status": "LOSS", "stake": amount, "duration": duration}
             res_line = f"📉 **Result:** `LOSS` (`-{format_money(amount)}`)"
-        else:
-            res_line = "⏳ **Result:** `PENDING` (Check IQ Option history)"
 
         bot.edit_message_text(
             f"📊 **OTC Quick Trade Result**\n"
@@ -2190,6 +2342,182 @@ def qt_custom_amount_step(m):
     qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
 
 
+# =========================================================
+# MULTI-ACCOUNT LOGIN & SWITCHER COMMANDS
+# =========================================================
+@bot.message_handler(commands=["login", "addaccount"])
+def cmd_login(m):
+    if not is_allowed(m.from_user.id):
+        return
+    msg = bot.send_message(
+        m.chat.id,
+        "📧 **Login to an IQ Option Account**\n"
+        "Enter the **IQ Option email** (or `/cancel` to abort):",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, _login_email_step)
+
+
+def _login_email_step(m):
+    if not is_allowed(m.from_user.id):
+        return
+    cid = m.chat.id
+    txt = (m.text or "").strip()
+    if not txt or txt.lower() == "/cancel":
+        bot.send_message(cid, "❌ Login cancelled.")
+        return
+
+    msg = bot.send_message(
+        cid,
+        f"🔑 Enter the **IQ Option password** for `{txt}`:\n"
+        f"_(Your password message will be deleted immediately after)_",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, _login_password_step, txt)
+
+
+def _login_password_step(m, email: str):
+    if not is_allowed(m.from_user.id):
+        return
+    cid = m.chat.id
+    password = (m.text or "").strip()
+
+    try:
+        bot.delete_message(cid, m.message_id)
+    except Exception:
+        pass
+
+    if not password or password.lower() == "/cancel":
+        bot.send_message(cid, "❌ Login cancelled.")
+        return
+
+    status_msg = bot.send_message(cid, f"⏳ Connecting `{email}` to IQ Option...", parse_mode="Markdown")
+
+    def _connect_worker():
+        sync_currency_config()
+        target_mode = OTC_MARTI["bal"]
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            ok, client, reason = _connect_iq_client(email, password, target_mode)
+
+        if ok and client:
+            save_user_account(cid, email, password, client, target_mode)
+            try:
+                bal = float(client.get_balance() or 0.0)
+                curr = client.get_currency() or OTC_MARTI["currency"]
+            except Exception:
+                bal = STATS.get("real_balance", 0.0)
+                curr = OTC_MARTI["currency"]
+
+            total_acc = len(user_accounts.get(cid, {}).get("accounts", {}))
+            mk = types.InlineKeyboardMarkup(row_width=2)
+            mk.add(
+                types.InlineKeyboardButton("🧪 Practice", callback_data="acc_mode|PRACTICE"),
+                types.InlineKeyboardButton("💵 Real", callback_data="acc_mode|REAL"),
+                types.InlineKeyboardButton("🔄 Switch Accounts", callback_data="acc_menu"),
+                types.InlineKeyboardButton("➕ Add Another", callback_data="acc_add"),
+            )
+            try:
+                bot.edit_message_text(
+                    f"✅ **Logged In & Active!**\n"
+                    f"• **Account:** `{email}`\n"
+                    f"• **Mode:** `{target_mode}`\n"
+                    f"• **Balance:** `{curr} {bal:,.2f}`\n"
+                    f"• **Saved Accounts:** `{total_acc}`",
+                    cid,
+                    status_msg.message_id,
+                    parse_mode="Markdown",
+                    reply_markup=mk,
+                )
+            except Exception:
+                bot.send_message(
+                    cid,
+                    f"✅ **Logged In & Active!**\n• **Account:** `{email}`\n• **Mode:** `{target_mode}`",
+                    parse_mode="Markdown",
+                    reply_markup=mk,
+                )
+        else:
+            try:
+                bot.edit_message_text(
+                    f"❌ **Login Failed for `{email}`**\nReason: `{reason}`\nSend `/login` to try again.",
+                    cid,
+                    status_msg.message_id,
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                bot.send_message(cid, f"❌ Login failed for `{email}`: `{reason}`", parse_mode="Markdown")
+
+    threading.Thread(target=_connect_worker, daemon=True).start()
+
+
+def render_accounts_menu(cid: int, mid: int = None):
+    ud = user_accounts.get(cid)
+    if not ud or not ud.get("accounts"):
+        txt = "⚠️ No accounts logged in yet. Send `/login` to add an IQ Option account."
+        if mid:
+            try:
+                bot.edit_message_text(txt, cid, mid, parse_mode="Markdown")
+                return
+            except Exception:
+                pass
+        bot.send_message(cid, txt, parse_mode="Markdown")
+        return
+
+    active_email = ud.get("active")
+    if active_email not in ud["accounts"]:
+        active_email = next(iter(ud["accounts"]))
+        ud["active"] = active_email
+
+    acc = ud["accounts"][active_email]
+    client = acc.get("api")
+    mode = acc.get("mode", OTC_MARTI["bal"])
+    try:
+        bal = float(client.get_balance() or 0.0) if client else 0.0
+        curr = client.get_currency() if client else OTC_MARTI["currency"]
+    except Exception:
+        bal = STATS.get("real_balance", 0.0)
+        curr = OTC_MARTI["currency"]
+
+    mk = types.InlineKeyboardMarkup(row_width=1)
+    for idx, em in enumerate(ud["accounts"].keys()):
+        prefix = "✅ " if em == active_email else "🔄 "
+        mk.add(types.InlineKeyboardButton(f"{prefix}{em}", callback_data=f"acc_sw|{idx}"))
+
+    mk.row(
+        types.InlineKeyboardButton("🧪 Practice", callback_data="acc_mode|PRACTICE"),
+        types.InlineKeyboardButton("💵 Real", callback_data="acc_mode|REAL"),
+    )
+    mk.row(
+        types.InlineKeyboardButton("➕ Login Another", callback_data="acc_add"),
+        types.InlineKeyboardButton("🚪 Remove Active", callback_data="acc_rm"),
+    )
+
+    txt = (
+        f"👤 **Active Account:** `{active_email}`\n"
+        f"• **Mode:** `{mode}`\n"
+        f"• **Balance:** `{curr} {bal:,.2f}`\n"
+        f"• **Martingale:** `{get_martingale_sequence_str()}`\n\n"
+        f"Tap an account or mode below to switch:"
+    )
+    if mid:
+        try:
+            bot.edit_message_text(txt, cid, mid, parse_mode="Markdown", reply_markup=mk)
+            return
+        except Exception:
+            pass
+    bot.send_message(cid, txt, parse_mode="Markdown", reply_markup=mk)
+
+
+@bot.message_handler(commands=["accounts"])
+def cmd_accounts(m):
+    if not is_allowed(m.from_user.id):
+        return
+    render_accounts_menu(m.chat.id)
+
+
+# =========================================================
+# MAIN MENU & BOT COMMANDS
+# =========================================================
 def main_menu_keyboard():
     sync_currency_config()
     mk = types.InlineKeyboardMarkup(row_width=2)
@@ -2215,7 +2543,10 @@ def main_menu_keyboard():
         types.InlineKeyboardButton("📉 Stats", callback_data="stats"),
         types.InlineKeyboardButton("🧠 AI Brain", callback_data="brain_btn"),
     )
-    mk.add(types.InlineKeyboardButton("⚙️ Settings", callback_data="settings"))
+    mk.add(
+        types.InlineKeyboardButton("👤 Accounts", callback_data="acc_menu"),
+        types.InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
+    )
     return mk
 
 
@@ -2235,7 +2566,7 @@ def cmd_start(m):
 def cmd_practice(m):
     if not is_allowed(m.from_user.id):
         return
-    ok, bal = set_account_balance_mode("PRACTICE")
+    ok, bal = set_account_balance_mode("PRACTICE", cid=m.chat.id)
     bot.send_message(
         m.chat.id,
         f"🎮 **PRACTICE MODE SELECTED (USD)**\nIQ Sync: {'✅' if ok else '⚠️'} | Balance: `{format_money(bal)}`\n💵 Martingale: `{get_martingale_sequence_str()}`",
@@ -2247,7 +2578,7 @@ def cmd_practice(m):
 def cmd_real(m):
     if not is_allowed(m.from_user.id):
         return
-    ok, bal = set_account_balance_mode("REAL")
+    ok, bal = set_account_balance_mode("REAL", cid=m.chat.id)
     bot.send_message(
         m.chat.id,
         f"💰 **REAL MODE SELECTED (NGN)**\nIQ Sync: {'✅' if ok else '⚠️'} | Balance: `{format_money(bal)}`\n💵 Martingale: `{get_martingale_sequence_str()}`",
@@ -2342,11 +2673,67 @@ def cmd_ready(m):
 
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(c):
-    global AUTO_TRADE_ENABLED, ENABLE_OTC
+    global AUTO_TRADE_ENABLED, ENABLE_OTC, iq, IQ_CONNECTED
     if not is_allowed(c.from_user.id):
         return
     cid = c.message.chat.id
     data = c.data or ""
+
+    # Multi-account callbacks
+    if data == "acc_menu":
+        bot.answer_callback_query(c.id)
+        render_accounts_menu(cid, c.message.message_id)
+        return
+
+    if data == "acc_add":
+        bot.answer_callback_query(c.id)
+        cmd_login(c.message)
+        return
+
+    if data.startswith("acc_sw|"):
+        idx = int(data.split("|", 1)[1])
+        ud = user_accounts.get(cid)
+        emails = list(ud.get("accounts", {}).keys()) if ud else []
+        if 0 <= idx < len(emails):
+            target_email = emails[idx]
+            ud["active"] = target_email
+            acc = ud["accounts"][target_email]
+            client = get_active_client(cid)
+            if client:
+                try:
+                    client.change_balance(acc.get("mode", OTC_MARTI["bal"]))
+                    bal = float(client.get_balance() or 0.0)
+                    STATS["real_balance"] = bal
+                    STATS["balance"] = bal
+                except Exception:
+                    pass
+            bot.answer_callback_query(c.id, f"Switched to {target_email}")
+        render_accounts_menu(cid, c.message.message_id)
+        return
+
+    if data.startswith("acc_mode|"):
+        mode = data.split("|", 1)[1]
+        ok, bal = set_account_balance_mode(mode, cid=cid)
+        bot.answer_callback_query(c.id, f"{mode}: {format_money(bal)}")
+        render_accounts_menu(cid, c.message.message_id)
+        return
+
+    if data == "acc_rm":
+        ud = user_accounts.get(cid)
+        if ud and ud.get("active") in ud.get("accounts", {}):
+            removed = ud["active"]
+            del ud["accounts"][removed]
+            rem = list(ud["accounts"].keys())
+            ud["active"] = rem[0] if rem else None
+            if rem and rem[0] in ud["accounts"]:
+                iq = ud["accounts"][rem[0]].get("api")
+                IQ_CONNECTED = bool(iq)
+            else:
+                iq = None
+                IQ_CONNECTED = False
+            bot.answer_callback_query(c.id, f"Removed {removed}")
+        render_accounts_menu(cid, c.message.message_id)
+        return
 
     if data in ("qt_start", "qt_rescan_norm", "qt_rescan_rec"):
         bot.answer_callback_query(c.id, "📡 Scanning OTC feed...")
@@ -2495,7 +2882,7 @@ def on_callback(c):
 
     if data == "toggle_bal":
         next_bal = "REAL" if OTC_MARTI["bal"] == "PRACTICE" else "PRACTICE"
-        ok, bal = set_account_balance_mode(next_bal)
+        ok, bal = set_account_balance_mode(next_bal, cid=cid)
         bot.answer_callback_query(c.id, f"Account: {next_bal} ({OTC_MARTI['currency']})")
         bot.send_message(
             cid,
