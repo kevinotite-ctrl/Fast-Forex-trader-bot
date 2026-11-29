@@ -2346,11 +2346,11 @@ def qt_custom_amount_step(m):
             parse_mode="Markdown",
         )
         bot.register_next_step_handler(retry, qt_custom_amount_step)
-        return.  
+        return
+
     msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
     qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
-
-# =========================================================
+    # =========================================================
 # OTC-ONLY MARATHON AUTO-TRADING MODULE (NO XAU • CHECKPOINT + MARTINGALE)
 # =========================================================
 def _marathon_round_stake(amount: float) -> float:
@@ -3641,4 +3641,4 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_polling, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port) 
+    app.run(host="0.0.0.0", port=port)
