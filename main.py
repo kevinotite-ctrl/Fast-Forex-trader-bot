@@ -2387,9 +2387,9 @@ def build_marathon_config(bal: float, preset_key: str = "balanced", custom_stake
         "base_stake": base_stake,
         "max_stake_cap": max_cap,
         "min_payout": 0.80,
-        "checkpoint_wins": 3,
+        "checkpoint_wins": 4,
         "reinvest_ratio": 0.75,
-        "max_martingale": 2,
+        "max_martingale": 4,
         "martingale_mult": preset["martingale_mult"],
         "tp_pct": preset["tp_pct"],
         "sl_pct": preset["sl_pct"],
@@ -2648,8 +2648,8 @@ class OTCMarathonSession:
                         else:
                             record_brain(pair, False, float((snap or {}).get("score", 80)), rsi_val, 25.0)
                             STATS["loss"] += 1
-                            self.total_losses += 1
-                            self.consecutive_losses += 1
+                            self.total_losses += 3
+                            self.consecutive_losses += 3
                             self.sprint_wins = 0
 
                             if self.martingale_step < self.cfg["max_martingale"]:
