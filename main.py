@@ -3952,6 +3952,192 @@ def handle_account_and_user_callbacks(call):
         render_user_manager(cid, mid)
         return
 
+# =========================================================
+# MULTI-ACCOUNT LOGIN (/connect) & ACCOUNT SWITCHER (/accounts)
+# =========================================================
+def render_accounts_panel(cid: int, message_id: int = None):
+    db = _load_accounts_db()
+    user_record = db.get(str(cid), {"active_email": "", "accounts": {}})
+    accounts = user_record.get("accounts", {})
+    active_email = (ACTIVE_CLIENTS.get(cid, {}).get("email") or user_record.get("active_email") or "").lower()
+    active_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
+
+    kb = types.InlineKeyboardMarkup()
+    lines = []
+
+    if not accounts:
+        lines.append("_No saved IQ Option accounts yet._")
+    else:
+        for idx, (em, info) in enumerate(accounts.items(), start=1):
+            is_cur = (em.lower() == active_email)
+            badge = "🟢 ACTIVE" if is_cur else "⚪ Saved"
+            lines.append(f"{idx}. `{em}` — {badge}")
+            if not is_cur:
+                kb.add(types.InlineKeyboardButton(f"🔄 Switch to {em}", callback_data=f"iq_use:{em}"))
+            kb.add(types.InlineKeyboardButton(f"🗑 Forget {em}", callback_data=f"iq_del:{em}"))
+
+    kb.row(
+        types.InlineKeyboardButton("➕ Login Another Account", callback_data="iq_login_new"),
+    )
+    kb.row(
+        types.InlineKeyboardButton("💰 REAL Mode", callback_data="switch_bal:REAL"),
+        types.InlineKeyboardButton("🧪 PRACTICE Mode", callback_data="switch_bal:PRACTICE"),
+    )
+    kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+    text = (
+        "🔐 **IQ OPTION ACCOUNT MANAGER**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"**Active Account:** `{active_email or 'None'}` (`{active_mode}`)\n\n"
+        + "\n".join(lines)
+        + "\n\nTap **➕ Login Another Account** to connect a different email, or tap a saved account to switch."
+    )
+
+    if message_id:
+        try:
+            bot.edit_message_text(chat_id=cid, message_id=message_id, text=text, parse_mode="Markdown", reply_markup=kb)
+            return
+        except Exception:
+            pass
+    bot.send_message(cid, text, parse_mode="Markdown", reply_markup=kb)
+
+
+def _step_receive_iq_email(message, panel_msg_id: int = None):
+    if not is_allowed(message.from_user.id):
+        return
+    cid = message.chat.id
+    email = (message.text or "").strip()
+    if "@" not in email or "." not in email:
+        bot.send_message(cid, "⚠️ Invalid email format. Tap **➕ Login Another Account** and try again.", parse_mode="Markdown")
+        return
+
+    prompt = bot.send_message(
+        cid,
+        f"🔑 Enter the IQ Option **password** for `{email}`:\n_(Your message will be deleted immediately after reading.)_",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(prompt, lambda m: _step_receive_iq_password(m, email, panel_msg_id))
+
+
+def _step_receive_iq_password(message, email: str, panel_msg_id: int = None):
+    if not is_allowed(message.from_user.id):
+        return
+    cid = message.chat.id
+    password = (message.text or "").strip()
+
+    # Delete password message from chat history for security
+    try:
+        bot.delete_message(cid, message.message_id)
+    except Exception:
+        pass
+
+    if not password:
+        bot.send_message(cid, "⚠️ Empty password. Login cancelled.")
+        return
+
+    wait_msg = bot.send_message(cid, f"⏳ Connecting to `{email}`...", parse_mode="Markdown")
+    curr_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
+
+    def _login_worker():
+        ok, info_msg = connect_iq_credentials(cid, email, password, mode=curr_mode)
+        prefix = "✅" if ok else "❌"
+        try:
+            bot.edit_message_text(f"{prefix} {info_msg}", cid, wait_msg.message_id, parse_mode="Markdown")
+        except Exception:
+            bot.send_message(cid, f"{prefix} {info_msg}", parse_mode="Markdown")
+        if ok:
+            render_accounts_panel(cid, panel_msg_id)
+
+    threading.Thread(target=_login_worker, daemon=True).start()
+
+
+@bot.message_handler(commands=["connect"])
+def cmd_connect_iq(m):
+    if not is_allowed(m.from_user.id):
+        return
+    cid = m.chat.id
+    try:
+        bot.clear_step_handler_by_chat_id(cid)
+    except Exception:
+        pass
+    prompt = bot.send_message(cid, "📧 Send the IQ Option **email address** you want to log into:", parse_mode="Markdown")
+    bot.register_next_step_handler(prompt, lambda msg: _step_receive_iq_email(msg, None))
+
+
+@bot.message_handler(commands=["accounts"])
+def cmd_accounts_iq(m):
+    if not is_allowed(m.from_user.id):
+        return
+    render_accounts_panel(m.chat.id)
+
+
+@bot.callback_query_handler(
+    func=lambda call: (
+        (call.data or "") in ("iq_login_new", "accounts_menu", "manage_accounts")
+        or (call.data or "").startswith("iq_use:")
+        or (call.data or "").startswith("iq_del:")
+    )
+)
+def handle_multi_account_callbacks(call):
+    cid = call.message.chat.id
+    mid = call.message.message_id
+    data = call.data or ""
+
+    if not is_allowed(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ Unauthorized", show_alert=True)
+        return
+
+    try:
+        bot.clear_step_handler_by_chat_id(cid)
+    except Exception:
+        pass
+
+    if data in ("accounts_menu", "manage_accounts"):
+        bot.answer_callback_query(call.id)
+        render_accounts_panel(cid, mid)
+        return
+
+    if data == "iq_login_new":
+        bot.answer_callback_query(call.id)
+        prompt = bot.send_message(cid, "📧 Send the IQ Option **email address** you want to log into:", parse_mode="Markdown")
+        bot.register_next_step_handler(prompt, lambda msg: _step_receive_iq_email(msg, mid))
+        return
+
+    if data.startswith("iq_use:"):
+        target_email = data.split(":", 1)[1].strip().lower()
+        db = _load_accounts_db()
+        acc = db.get(str(cid), {}).get("accounts", {}).get(target_email)
+        if not acc:
+            bot.answer_callback_query(call.id, "Account credentials not found.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id, f"Switching to {target_email}...")
+        curr_mode = str(OTC_MARTI.get("bal", acc.get("mode", "PRACTICE"))).upper()
+
+        def _switch_worker():
+            ok, info_msg = connect_iq_credentials(cid, acc["email"], acc["password"], mode=curr_mode)
+            bot.send_message(cid, f"{'✅' if ok else '❌'} {info_msg}", parse_mode="Markdown")
+            render_accounts_panel(cid, mid)
+
+        threading.Thread(target=_switch_worker, daemon=True).start()
+        return
+
+    if data.startswith("iq_del:"):
+        target_email = data.split(":", 1)[1].strip().lower()
+        db = _load_accounts_db()
+        user_rec = db.get(str(cid), {})
+        if target_email in user_rec.get("accounts", {}):
+            del user_rec["accounts"][target_email]
+            if user_rec.get("active_email") == target_email:
+                user_rec["active_email"] = ""
+            db[str(cid)] = user_rec
+            _save_accounts_db(db)
+            bot.answer_callback_query(call.id, f"Removed {target_email}")
+        else:
+            bot.answer_callback_query(call.id, "Already removed")
+        render_accounts_panel(cid, mid)
+        return
+
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(c):
     global AUTO_TRADE_ENABLED, ENABLE_OTC, iq, IQ_CONNECTED
