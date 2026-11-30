@@ -3697,6 +3697,260 @@ def cmd_ready(m):
     send_photo_to_channel_sync(READY_PHOTO, get_ready_text())
     bot.reply_to(m, "✅ Ready checklist posted to channel.")
 
+# =========================================================
+# ACCOUNT SWITCHING (FIXED) & OWNER USER MANAGEMENT
+# =========================================================
+def switch_iq_balance_mode(cid: int, target_mode: str) -> tuple:
+    """Safely switch active IQ Option client between REAL and PRACTICE."""
+    mode = str(target_mode).strip().upper()
+    if mode not in ("REAL", "PRACTICE"):
+        return False, "Invalid account mode."
+
+    if cid in ACTIVE_MARATHONS:
+        return False, "Stop active OTC Marathon before switching accounts."
+
+    client = get_active_client(cid)
+    if not client:
+        return False, "No IQ Option account connected. Use /connect first."
+
+    try:
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            client.change_balance(mode)
+            time.sleep(0.4)
+            bal = float(client.get_balance() or 0.0)
+            curr = ""
+            if hasattr(client, "get_currency"):
+                try:
+                    curr = str(client.get_currency() or "").upper()
+                except Exception:
+                    curr = ""
+
+        OTC_MARTI["bal"] = mode
+        if curr:
+            OTC_MARTI["currency"] = curr
+        else:
+            OTC_MARTI["currency"] = "NGN" if mode == "REAL" else "USD"
+
+        if "sync_currency_config" in globals() and callable(globals()["sync_currency_config"]):
+            sync_currency_config()
+
+        if "USER_ACCOUNTS" in globals() and isinstance(USER_ACCOUNTS, dict):
+            if cid in USER_ACCOUNTS and isinstance(USER_ACCOUNTS[cid], dict):
+                USER_ACCOUNTS[cid]["mode"] = mode
+
+        return True, f"Switched to {mode} ({OTC_MARTI['currency']}) — Balance: {format_money(bal)}"
+    except Exception as e:
+        return False, f"Switch error: {e}"
+
+
+def render_user_manager(chat_id: int, message_id: int = None):
+    if not is_owner(chat_id):
+        bot.send_message(chat_id, "⛔ Owner only.")
+        return
+
+    sorted_users = sorted(ALLOWED_USERS)
+    lines = []
+    kb = types.InlineKeyboardMarkup()
+
+    for uid in sorted_users:
+        if uid == int(OWNER_ID):
+            lines.append(f"• `{uid}` 👑 *(Owner)*")
+        else:
+            lines.append(f"• `{uid}` ✅ *(Authorized)*")
+            kb.add(types.InlineKeyboardButton(f"🗑 Remove {uid}", callback_data=f"usr_del:{uid}"))
+
+    kb.row(
+        types.InlineKeyboardButton("➕ Add User ID", callback_data="usr_add_prompt"),
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="usr_manage"),
+    )
+    kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+    text = (
+        "👥 **BOT USER ACCESS CONTROL**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"**Authorized Users (`{len(sorted_users)}`):**\n"
+        + "\n".join(lines)
+        + "\n\nTap **➕ Add User ID** to grant access or **🗑 Remove** to revoke access."
+    )
+
+    if message_id:
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown", reply_markup=kb)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
+
+
+def _handle_add_user_input(message, panel_msg_id: int = None):
+    if not is_owner(message.from_user.id):
+        return
+    cid = message.chat.id
+    raw = (message.text or "").strip()
+
+    # Support forwarded message or numeric Telegram User ID
+    target_uid = None
+    if getattr(message, "forward_from", None):
+        target_uid = int(message.forward_from.id)
+    else:
+        try:
+            target_uid = int(raw)
+        except ValueError:
+            target_uid = None
+
+    if not target_uid or target_uid <= 0:
+        bot.send_message(
+            cid,
+            "⚠️ Invalid User ID. Send a numeric Telegram ID (e.g. `123456789`) or forward a message from that user.",
+            parse_mode="Markdown",
+        )
+        return
+
+    added = add_allowed_user(target_uid)
+    if added:
+        bot.send_message(cid, f"✅ User `{target_uid}` has been **added** to the bot.", parse_mode="Markdown")
+    else:
+        bot.send_message(cid, f"ℹ️ User `{target_uid}` is already authorized.", parse_mode="Markdown")
+
+    render_user_manager(cid, panel_msg_id)
+
+
+@bot.message_handler(commands=["users"])
+def cmd_manage_users(m):
+    if not is_owner(m.from_user.id):
+        return
+    render_user_manager(m.chat.id)
+
+
+@bot.message_handler(commands=["adduser"])
+def cmd_add_user(m):
+    if not is_owner(m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(m.chat.id, "Usage: `/adduser 123456789`", parse_mode="Markdown")
+        return
+    uid = int(parts[1])
+    if add_allowed_user(uid):
+        bot.send_message(m.chat.id, f"✅ Added user `{uid}`.", parse_mode="Markdown")
+    else:
+        bot.send_message(m.chat.id, f"ℹ️ User `{uid}` is already in the list.", parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["removeuser"])
+def cmd_remove_user(m):
+    if not is_owner(m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(m.chat.id, "Usage: `/removeuser 123456789`", parse_mode="Markdown")
+        return
+    uid = int(parts[1])
+    if uid == int(OWNER_ID):
+        bot.send_message(m.chat.id, "⛔ You cannot remove the owner account.")
+        return
+    if remove_allowed_user(uid):
+        bot.send_message(m.chat.id, f"🗑 Removed user `{uid}`.", parse_mode="Markdown")
+    else:
+        bot.send_message(m.chat.id, f"⚠️ User `{uid}` was not found in the list.", parse_mode="Markdown")
+
+
+@bot.callback_query_handler(
+    func=lambda call: (
+        (call.data or "") in (
+            "switch_real",
+            "switch_practice",
+            "switch_account",
+            "toggle_account",
+            "bal_real",
+            "bal_practice",
+            "usr_manage",
+            "usr_add_prompt",
+        )
+        or (call.data or "").startswith("switch_bal:")
+        or (call.data or "").startswith("acc_switch:")
+        or (call.data or "").startswith("usr_del:")
+    )
+)
+def handle_account_and_user_callbacks(call):
+    cid = call.message.chat.id
+    mid = call.message.message_id
+    data = call.data or ""
+
+    if not is_allowed(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ Unauthorized", show_alert=True)
+        return
+
+    try:
+        bot.clear_step_handler_by_chat_id(cid)
+    except Exception:
+        pass
+
+    # --- Account Mode Switching ---
+    if data in ("switch_real", "switch_practice", "switch_account", "toggle_account", "bal_real", "bal_practice") or data.startswith("switch_bal:"):
+        if data.startswith("switch_bal:"):
+            target_mode = data.split(":", 1)[1].upper()
+        elif data in ("switch_real", "bal_real"):
+            target_mode = "REAL"
+        elif data in ("switch_practice", "bal_practice"):
+            target_mode = "PRACTICE"
+        else:
+            curr_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
+            target_mode = "PRACTICE" if curr_mode == "REAL" else "REAL"
+
+        ok, msg = switch_iq_balance_mode(cid, target_mode)
+        bot.answer_callback_query(call.id, msg[:190], show_alert=not ok)
+
+        if ok:
+            if "send_main_dashboard" in globals() and callable(globals()["send_main_dashboard"]):
+                send_main_dashboard(cid, edit_msg_id=mid)
+            elif "render_main_menu" in globals() and callable(globals()["render_main_menu"]):
+                render_main_menu(cid, mid)
+            else:
+                bot.send_message(cid, f"✅ {msg}")
+        return
+
+    # --- Saved Account Slot Switching ---
+    if data.startswith("acc_switch:"):
+        slot_key = data.split(":", 1)[1]
+        if "switch_saved_account" in globals() and callable(globals()["switch_saved_account"]):
+            ok, msg = switch_saved_account(cid, slot_key)
+            bot.answer_callback_query(call.id, msg[:190], show_alert=not ok)
+            if ok and "send_main_dashboard" in globals():
+                send_main_dashboard(cid, edit_msg_id=mid)
+        else:
+            bot.answer_callback_query(call.id, "Use /connect to link another account.", show_alert=True)
+        return
+
+    # --- Owner User Management ---
+    if not is_owner(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ Owner only", show_alert=True)
+        return
+
+    if data == "usr_manage":
+        bot.answer_callback_query(call.id)
+        render_user_manager(cid, mid)
+        return
+
+    if data == "usr_add_prompt":
+        bot.answer_callback_query(call.id)
+        prompt = bot.send_message(
+            cid,
+            "➕ Send the **Telegram User ID** to add (e.g. `123456789`) or forward a message from that user:",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(prompt, lambda m: _handle_add_user_input(m, mid))
+        return
+
+    if data.startswith("usr_del:"):
+        uid = int(data.split(":", 1)[1])
+        if remove_allowed_user(uid):
+            bot.answer_callback_query(call.id, f"Removed {uid}")
+        else:
+            bot.answer_callback_query(call.id, "Cannot remove user", show_alert=True)
+        render_user_manager(cid, mid)
+        return
 
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(c):
