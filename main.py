@@ -239,6 +239,59 @@ def get_lagos_day():
 def is_allowed(uid):
     return uid == OWNER_ID
 
+USERS_DB_FILE = "allowed_users.json"
+
+
+def _load_allowed_users() -> set:
+    users = {int(OWNER_ID)}
+    if os.path.exists(USERS_DB_FILE):
+        try:
+            with open(USERS_DB_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    for uid in data:
+                        users.add(int(uid))
+        except Exception as e:
+            print(f"Load allowed_users err: {e}")
+    return users
+
+
+def _save_allowed_users(users: set):
+    users = {int(u) for u in users} | {int(OWNER_ID)}
+    try:
+        with open(USERS_DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(list(users)), f, indent=2)
+    except Exception as e:
+        print(f"Save allowed_users err: {e}")
+
+
+ALLOWED_USERS = _load_allowed_users()
+
+
+def is_owner(user_id: int) -> bool:
+    return int(user_id) == int(OWNER_ID)
+
+
+def is_allowed(user_id: int) -> bool:
+    return int(user_id) in ALLOWED_USERS
+
+
+def add_allowed_user(user_id: int) -> bool:
+    uid = int(user_id)
+    if uid in ALLOWED_USERS:
+        return False
+    ALLOWED_USERS.add(uid)
+    _save_allowed_users(ALLOWED_USERS)
+    return True
+
+
+def remove_allowed_user(user_id: int) -> bool:
+    uid = int(user_id)
+    if uid == int(OWNER_ID) or uid not in ALLOWED_USERS:
+        return False
+    ALLOWED_USERS.remove(uid)
+    _save_allowed_users(ALLOWED_USERS)
+    return True
 
 def is_real_hours():
     try:
@@ -251,7 +304,6 @@ def is_real_hours():
         if now.weekday() >= 5:
             return False
         return 7 <= now.hour < 20
-
 
 def get_rest_remaining() -> float:
     with SESSION_LOCK:
