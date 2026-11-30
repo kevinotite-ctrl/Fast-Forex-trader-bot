@@ -2507,119 +2507,111 @@ def build_marathon_config(
         "asset_cooldown_sec": 120,
     }
 
+def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
+        """
+        Standalone multi-indicator strategy matching Quick Trade's sniper rules,
+        completely decoupled from Quick Trade's state, cooldowns, and settings.
+        """
+        if not candles or len(candles) < 25:
+            return {}
 
-def _marathon_evaluate_signal(pair: str, expiry_sec: int = 60) -> dict:
-    """
-    Multi-confluence OTC strategy:
-    1. EMA(9) vs EMA(21) trend alignment
-    2. MACD(12,26,9) histogram momentum
-    3. RSI(7) anti-overbought/oversold exhaustion filter
-    4. Price impulse & candle body confirmation
-    """
-    pair = pair.strip().upper()
-    payout_pct = int(round(get_payout(pair) * 100))
-    candle_size = 30 if expiry_sec <= 30 else 60
+        closes = [float(c["close"]) for c in candles]
+        opens = [float(c["open"]) for c in candles]
+        highs = [float(c["max"]) for c in candles]
+        lows = [float(c["min"]) for c in candles]
 
-    df = get_candles(pair, size=candle_size, count=60)
-    if df is None or len(df) < 30:
-        base = qt_scan_otc_pair(pair, expiry_sec)
-        base["score"] = min(75, base.get("score", 65))
-        return base
+        # 1. Fast & Slow EMA (9 & 21)
+        def _ema(series, period):
+            k = 2.0 / (period + 1)
+            val = sum(series[:period]) / period
+            for price in series[period:]:
+                val = (price * k) + (val * (1.0 - k))
+            return val
 
-    close = df["close"].astype(float)
-    open_ = df["open"].astype(float)
-    high = df["max"].astype(float)
-    low = df["min"].astype(float)
+        ema9 = _ema(closes, 9)
+        ema21 = _ema(closes, 21)
 
-    ema9 = float(close.ewm(9, adjust=False).mean().iloc[-1])
-    ema21 = float(close.ewm(21, adjust=False).mean().iloc[-1])
-    ema9_prev = float(close.ewm(9, adjust=False).mean().iloc[-2])
+        # 2. RSI (14)
+        gains, losses = [], []
+        for i in range(-14, 0):
+            diff = closes[i] - closes[i - 1]
+            gains.append(max(0.0, diff))
+            losses.append(max(0.0, -diff))
+        avg_gain = sum(gains) / 14.0
+        avg_loss = sum(losses) / 14.0
+        rs = (avg_gain / avg_loss) if avg_loss > 0 else 100.0
+        rsi14 = 100.0 - (100.0 / (1.0 + rs))
 
-    ema12 = close.ewm(12, adjust=False).mean()
-    ema26 = close.ewm(26, adjust=False).mean()
-    macd = ema12 - ema26
-    sig_line = macd.ewm(9, adjust=False).mean()
-    hist_now = float((macd - sig_line).iloc[-1])
-    hist_prev = float((macd - sig_line).iloc[-2])
+        # 3. Bollinger Bands (20, 2.0)
+        bb_slice = closes[-20:]
+        sma20 = sum(bb_slice) / 20.0
+        variance = sum((x - sma20) ** 2 for x in bb_slice) / 20.0
+        std20 = variance ** 0.5
+        bb_upper = sma20 + (2.0 * std20)
+        bb_lower = sma20 - (2.0 * std20)
 
-    r7 = float(calc_rsi(close, 7).iloc[-1])
-    r7_prev = float(calc_rsi(close, 7).iloc[-2])
+        # 4. Candle body & wick confirmation
+        c_open, c_close, c_high, c_low = opens[-1], closes[-1], highs[-1], lows[-1]
+        p_open, p_close = opens[-2], closes[-2]
+        body = abs(c_close - c_open)
+        total_range = max(c_high - c_low, 1e-9)
+        body_ratio = body / total_range
 
-    c_now = float(close.iloc[-1])
-    o_now = float(open_.iloc[-1])
-    c_prev = float(close.iloc[-2])
-    c_3bar = float(close.iloc[-4])
-    rng_now = max(float(high.iloc[-1] - low.iloc[-1]), 1e-10)
-    body_ratio = abs(c_now - o_now) / rng_now
-    mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
+        call_score = 0
+        put_score = 0
+        reasons = []
 
-    # Block flat/doji indecision candles
-    if body_ratio < 0.22:
-        return {
-            "pair": pair,
-            "signal": None,
-            "rsi": round(r7, 1),
-            "mom_pct": round(mom_pct, 3),
-            "score": 45,
-            "payout": payout_pct,
-            "reason": "Indecision candle",
-        }
+        # Trend filter (EMA 9 vs EMA 21)
+        if ema9 > ema21 and c_close > ema9:
+            call_score += 30
+            reasons.append("EMA9>21")
+        elif ema9 < ema21 and c_close < ema9:
+            put_score += 30
+            reasons.append("EMA9<21")
 
-    call_score = 0
-    put_score = 0
+        # RSI momentum zone (avoid exhausted extremes, catch strong impulse)
+        if 52.0 <= rsi14 <= 68.0:
+            call_score += 25
+            reasons.append(f"RSI {rsi14:.1f}")
+        elif 32.0 <= rsi14 <= 48.0:
+            put_score += 25
+            reasons.append(f"RSI {rsi14:.1f}")
 
-    # 1. Trend filter (EMA9 vs EMA21 + slope)
-    if ema9 > ema21 and ema9 > ema9_prev:
-        call_score += 28
-    elif ema9 < ema21 and ema9 < ema9_prev:
-        put_score += 28
+        # Bollinger Band bounce / momentum continuation
+        if lows[-2] <= bb_lower and c_close > c_open and c_close > bb_lower:
+            call_score += 25
+            reasons.append("BB Lower Reversal")
+        elif highs[-2] >= bb_upper and c_close < c_open and c_close < bb_upper:
+            put_score += 25
+            reasons.append("BB Upper Reversal")
+        elif c_close > sma20 and p_close <= sma20:
+            call_score += 20
+            reasons.append("BB Mid Cross Up")
+        elif c_close < sma20 and p_close >= sma20:
+            put_score += 20
+            reasons.append("BB Mid Cross Down")
 
-    # 2. MACD histogram momentum acceleration
-    if hist_now > 0 and hist_now >= hist_prev:
-        call_score += 24
-    elif hist_now < 0 and hist_now <= hist_prev:
-        put_score += 24
+        # Price action confirmation (engulfing / strong momentum candle)
+        if c_close > c_open and body_ratio >= 0.55 and c_close > p_open:
+            call_score += 20
+            reasons.append("Bullish Engulf/Body")
+        elif c_close < c_open and body_ratio >= 0.55 and c_close < p_open:
+            put_score += 20
+            reasons.append("Bearish Engulf/Body")
 
-    # 3. Candle direction & impulse
-    if c_now > o_now and c_now > c_prev and mom_pct > 0.008:
-        call_score += 22
-    elif c_now < o_now and c_now < c_prev and mom_pct < -0.008:
-        put_score += 22
-
-    # 4. RSI(7) sweet-spot filter (avoid chasing exhausted tops/bottoms)
-    if 46.0 <= r7 <= 69.0 and r7 >= r7_prev:
-        call_score += 18
-    elif r7 > 74.0:
-        call_score -= 20
-
-    if 31.0 <= r7 <= 54.0 and r7 <= r7_prev:
-        put_score += 18
-    elif r7 < 26.0:
-        put_score -= 20
-
-    if call_score >= 72 and call_score > put_score + 15:
-        signal = "CALL"
-        score = min(98, call_score)
-        reason = f"EMA9>21 + MACD+ + RSI {r7:.0f}"
-    elif put_score >= 72 and put_score > call_score + 15:
-        signal = "PUT"
-        score = min(98, put_score)
-        reason = f"EMA9<21 + MACD- + RSI {r7:.0f}"
-    else:
-        signal = None
-        score = max(call_score, put_score)
-        reason = "No confluence"
-
-    return {
-        "pair": pair,
-        "signal": signal,
-        "rsi": round(r7, 1),
-        "mom_pct": round(mom_pct, 3),
-        "score": score,
-        "payout": payout_pct,
-        "reason": reason,
-    }
-
+        if call_score >= 75 and call_score > put_score:
+            return {
+                "direction": "call",
+                "confidence": call_score,
+                "reason": " + ".join(reasons),
+            }
+        if put_score >= 75 and put_score > call_score:
+            return {
+                "direction": "put",
+                "confidence": put_score,
+                "reason": " + ".join(reasons),
+            }
+        return {}
 
 def _marathon_ensure_log():
     if not os.path.exists(MARATHON_LOG_FILE):
