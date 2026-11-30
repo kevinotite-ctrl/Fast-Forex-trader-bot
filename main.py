@@ -2676,44 +2676,61 @@ class OTCMarathonSession:
         self.last_note = "Scanning OTC multi-confluence setups..."
         _marathon_ensure_log()
 
-    def _otc_candidates(self):
-        now = time.time()
-        cd = self.cfg["asset_cooldown_sec"]
-        min_p = self.cfg["min_payout"]
-        pool = [p for p in qt_get_otc_pool() if qt_is_otc(p)]
+   def _get_open_otc_candidates(self, client) -> list:
+        """Scan OTC_PAIRS independently for open OTC markets meeting min_payout."""
+        pool = [str(p).strip().upper() for p in OTC_PAIRS if "OTC" in str(p).upper()]
 
-        eligible = []
-        for pair in pool:
-            if now - self.pair_last_traded.get(pair, 0.0) < cd:
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            try:
+                all_profit = client.get_all_profit() or {}
+            except Exception:
+                all_profit = {}
+
+        candidates = []
+        for sym in pool:
+            p_info = all_profit.get(sym, {})
+            turbo_p = float(p_info.get("turbo", 0) or 0) * 100.0
+            binary_p = float(p_info.get("binary", 0) or 0) * 100.0
+            best_payout = max(turbo_p, binary_p)
+            if best_payout >= self.min_payout:
+                candidates.append((sym, round(best_payout, 1)))
+
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return candidates
+
+    def _pick_best_signal(self, client) -> tuple:
+        """Evaluate open OTC pairs using Marathon's own decoupled strategy."""
+        candidates = self._get_open_otc_candidates(client)
+        best_pick = None
+        best_score = -1
+
+        for sym, payout in candidates:
+            if not self.running:
+                return None
+
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                try:
+                    candles = client.get_candles(sym, 60, 40, time.time())
+                except Exception:
+                    candles = None
+
+            sig = self._marathon_analyze_candles(sym, candles)
+            if not sig:
                 continue
-            if is_pair_blocked(pair):
-                continue
-            payout = float(get_payout(pair) or 0.85)
-            if payout >= min_p:
-                eligible.append((pair, payout))
 
-        if not eligible:
-            eligible = [
-                (p, float(get_payout(p) or 0.85))
-                for p in pool
-                if now - self.pair_last_traded.get(p, 0.0) >= cd
-            ]
-        return eligible
+            score = int(sig.get("confidence", 0))
+            if score > best_score:
+                best_score = score
+                best_pick = (
+                    sym,
+                    sig["direction"],
+                    payout,
+                    f"{sig['reason']} ({score}%)",
+                )
 
-    def _confirm_signal(self, pair: str):
-        snap = _marathon_evaluate_signal(pair, self.cfg["expiry_sec"])
-        sig = (snap or {}).get("signal")
-        if sig not in ("CALL", "PUT"):
-            self.pending_confirmation.pop(pair, None)
-            return None, snap
-
-        prev = self.pending_confirmation.get(pair)
-        if prev == sig:
-            self.pending_confirmation.pop(pair, None)
-            return sig, snap
-
-        self.pending_confirmation[pair] = sig
-        return None, snap
+        return best_pick
 
     def _update_card(self, running: bool = True):
         sync_currency_config()
