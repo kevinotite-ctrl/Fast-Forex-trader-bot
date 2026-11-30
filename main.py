@@ -1034,6 +1034,22 @@ def get_payout(pair):
     except Exception:
         return PAYOUT_CACHE.get(pair, 0.85)
 
+def sync_live_otc_actives(client):
+    """Refresh iqoptionapi ACTIVES map from live IQ Option server & add open OTC pairs."""
+    global OTC_PAIRS
+    try:
+        from iqoptionapi import constants as iq_const
+        if hasattr(client, "update_ACTIVES_OPCODE"):
+            client.update_ACTIVES_OPCODE()
+        all_profit = client.get_all_profit() or {}
+        desired_exotics = ["USDZAR-OTC", "USDMXN-OTC", "USDMXN-OTC-L", "USDNGN-OTC"]
+        for sym in desired_exotics:
+            if sym in iq_const.ACTIVES and sym in all_profit:
+                if sym not in OTC_PAIRS:
+                    OTC_PAIRS.append(sym)
+                PAIR_EMOJI.setdefault(sym, f"💱 {sym}")
+    except Exception as e:
+        print(f"OTC active sync err: {e}")
 
 def get_candles(pair, size=60, count=100):
     client = get_active_client(OWNER_ID)
@@ -1052,7 +1068,6 @@ def get_candles(pair, size=60, count=100):
         except Exception:
             time.sleep(0.4)
     return None
-
 
 def calc_rsi(closes, period=7):
     delta = closes.diff()
