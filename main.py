@@ -2676,7 +2676,7 @@ class OTCMarathonSession:
         self.last_note = "Scanning OTC multi-confluence setups..."
         _marathon_ensure_log()
 
-   def _get_open_otc_candidates(self, client) -> list:
+def _get_open_otc_candidates(self, client) -> list:
         """Scan OTC_PAIRS independently for open OTC markets meeting min_payout."""
         pool = [str(p).strip().upper() for p in OTC_PAIRS if "OTC" in str(p).upper()]
 
@@ -2731,7 +2731,7 @@ class OTCMarathonSession:
                 )
 
         return best_pick
-
+    
     def _update_card(self, running: bool = True):
         sync_currency_config()
         curr_bal = float(get_real_balance(cid=self.chat_id) or (self.start_balance + self.net_profit))
