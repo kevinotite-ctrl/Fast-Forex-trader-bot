@@ -2508,10 +2508,6 @@ def build_marathon_config(
     }
 
 def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
-        """
-        Standalone multi-indicator strategy matching Quick Trade's sniper rules,
-        completely decoupled from Quick Trade's state, cooldowns, and settings.
-        """
         if not candles or len(candles) < 25:
             return {}
 
@@ -2520,7 +2516,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
         highs = [float(c["max"]) for c in candles]
         lows = [float(c["min"]) for c in candles]
 
-        # 1. Fast & Slow EMA (9 & 21)
         def _ema(series, period):
             k = 2.0 / (period + 1)
             val = sum(series[:period]) / period
@@ -2531,7 +2526,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
         ema9 = _ema(closes, 9)
         ema21 = _ema(closes, 21)
 
-        # 2. RSI (14)
         gains, losses = [], []
         for i in range(-14, 0):
             diff = closes[i] - closes[i - 1]
@@ -2542,7 +2536,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
         rs = (avg_gain / avg_loss) if avg_loss > 0 else 100.0
         rsi14 = 100.0 - (100.0 / (1.0 + rs))
 
-        # 3. Bollinger Bands (20, 2.0)
         bb_slice = closes[-20:]
         sma20 = sum(bb_slice) / 20.0
         variance = sum((x - sma20) ** 2 for x in bb_slice) / 20.0
@@ -2550,7 +2543,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
         bb_upper = sma20 + (2.0 * std20)
         bb_lower = sma20 - (2.0 * std20)
 
-        # 4. Candle body & wick confirmation
         c_open, c_close, c_high, c_low = opens[-1], closes[-1], highs[-1], lows[-1]
         p_open, p_close = opens[-2], closes[-2]
         body = abs(c_close - c_open)
@@ -2561,7 +2553,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
         put_score = 0
         reasons = []
 
-        # Trend filter (EMA 9 vs EMA 21)
         if ema9 > ema21 and c_close > ema9:
             call_score += 30
             reasons.append("EMA9>21")
@@ -2569,7 +2560,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
             put_score += 30
             reasons.append("EMA9<21")
 
-        # RSI momentum zone (avoid exhausted extremes, catch strong impulse)
         if 52.0 <= rsi14 <= 68.0:
             call_score += 25
             reasons.append(f"RSI {rsi14:.1f}")
@@ -2577,7 +2567,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
             put_score += 25
             reasons.append(f"RSI {rsi14:.1f}")
 
-        # Bollinger Band bounce / momentum continuation
         if lows[-2] <= bb_lower and c_close > c_open and c_close > bb_lower:
             call_score += 25
             reasons.append("BB Lower Reversal")
@@ -2591,7 +2580,6 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
             put_score += 20
             reasons.append("BB Mid Cross Down")
 
-        # Price action confirmation (engulfing / strong momentum candle)
         if c_close > c_open and body_ratio >= 0.55 and c_close > p_open:
             call_score += 20
             reasons.append("Bullish Engulf/Body")
@@ -2612,6 +2600,60 @@ def _marathon_analyze_candles(self, sym: str, candles: list) -> dict:
                 "reason": " + ".join(reasons),
             }
         return {}
+
+    def _get_open_otc_candidates(self, client) -> list:
+        pool = [str(p).strip().upper() for p in OTC_PAIRS if "OTC" in str(p).upper()]
+
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            try:
+                all_profit = client.get_all_profit() or {}
+            except Exception:
+                all_profit = {}
+
+        candidates = []
+        for sym in pool:
+            p_info = all_profit.get(sym, {})
+            turbo_p = float(p_info.get("turbo", 0) or 0) * 100.0
+            binary_p = float(p_info.get("binary", 0) or 0) * 100.0
+            best_payout = max(turbo_p, binary_p)
+            if best_payout >= self.min_payout:
+                candidates.append((sym, round(best_payout, 1)))
+
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return candidates
+
+    def _pick_best_signal(self, client) -> tuple:
+        candidates = self._get_open_otc_candidates(client)
+        best_pick = None
+        best_score = -1
+
+        for sym, payout in candidates:
+            if not self.running:
+                return None
+
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                try:
+                    candles = client.get_candles(sym, 60, 40, time.time())
+                except Exception:
+                    candles = None
+
+            sig = self._marathon_analyze_candles(sym, candles)
+            if not sig:
+                continue
+
+            score = int(sig.get("confidence", 0))
+            if score > best_score:
+                best_score = score
+                best_pick = (
+                    sym,
+                    sig["direction"],
+                    payout,
+                    f"{sig['reason']} ({score}%)",
+                )
+
+        return best_pick
 
 def _marathon_ensure_log():
     if not os.path.exists(MARATHON_LOG_FILE):
