@@ -3576,18 +3576,104 @@ def main_menu_keyboard():
     )
     return mk
 
-
-@bot.message_handler(commands=["start", "menu"])
-def cmd_start(m):
-    if not is_allowed(m.from_user.id):
-        return
-    bot.send_message(
-        m.chat.id,
-        f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
-        parse_mode="Markdown",
-        reply_markup=main_menu_keyboard()
+def render_login_welcome(cid: int, message_id: int = None):
+    """Prompt unauthenticated users to log into their IQ Option account on /start."""
+    text = (
+        "👋 **WELCOME TO TRAILBLAZER IQ BOT**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🔐 **Step 1: Connect Your IQ Option Account**\n\n"
+        "You must log into your IQ Option account first to view live balances, "
+        "scan OTC signals, or run **OTC Marathon**.\n\n"
+        "Tap the button below to enter your IQ Option email and password:"
     )
 
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton("🔐 Login to IQ Option", callback_data="iq_login_new"))
+
+    db = _load_accounts_db()
+    saved_accounts = db.get(str(cid), {}).get("accounts", {})
+    if saved_accounts:
+        kb.row(types.InlineKeyboardButton("📂 Saved Accounts", callback_data="accounts_menu"))
+
+    if message_id:
+        try:
+            bot.edit_message_text(
+                chat_id=cid,
+                message_id=message_id,
+                text=text,
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+            return
+        except Exception:
+            pass
+    bot.send_message(cid, text, parse_mode="Markdown", reply_markup=kb)
+
+
+@bot.message_handler(commands=["start"])
+def cmd_start(m):
+    uid = m.from_user.id
+    cid = m.chat.id
+
+    if not is_allowed(uid):
+        bot.send_message(
+            cid,
+            f"⛔ **Access Restricted**\nYour Telegram ID: `{uid}`\nAsk the bot admin to authorize your ID.",
+            parse_mode="Markdown",
+        )
+        return
+
+    try:
+        bot.clear_step_handler_by_chat_id(cid)
+    except Exception:
+        pass
+
+    # 1. If user already has an active connected IQ Option session, open dashboard
+    client = get_active_client(cid)
+    if client:
+        try:
+            if client.check_connect():
+                if "send_main_dashboard" in globals() and callable(globals()["send_main_dashboard"]):
+                    send_main_dashboard(cid)
+                elif "render_main_menu" in globals() and callable(globals()["render_main_menu"]):
+                    render_main_menu(cid)
+                return
+        except Exception:
+            pass
+
+    # 2. If user has a previously saved account on disk, auto-reconnect in background
+    db = _load_accounts_db()
+    user_rec = db.get(str(cid), {})
+    active_em = (user_rec.get("active_email") or "").strip().lower()
+    saved_acc = user_rec.get("accounts", {}).get(active_em)
+
+    if saved_acc and saved_acc.get("email") and saved_acc.get("password"):
+        wait_msg = bot.send_message(cid, f"⏳ Reconnecting to `{saved_acc['email']}`...", parse_mode="Markdown")
+        saved_mode = saved_acc.get("mode", "PRACTICE")
+
+        def _auto_reconnect():
+            ok, msg = connect_iq_credentials(cid, saved_acc["email"], saved_acc["password"], mode=saved_mode)
+            if ok:
+                try:
+                    bot.delete_message(cid, wait_msg.message_id)
+                except Exception:
+                    pass
+                if "send_main_dashboard" in globals() and callable(globals()["send_main_dashboard"]):
+                    send_main_dashboard(cid)
+                elif "render_main_menu" in globals() and callable(globals()["render_main_menu"]):
+                    render_main_menu(cid)
+            else:
+                try:
+                    bot.delete_message(cid, wait_msg.message_id)
+                except Exception:
+                    pass
+                render_login_welcome(cid)
+
+        threading.Thread(target=_auto_reconnect, daemon=True).start()
+        return
+
+    # 3. Brand-new user or logged-out user -> force IQ Option login prompt first
+    render_login_welcome(cid)
 
 @bot.message_handler(commands=["practice"])
 def cmd_practice(m):
