@@ -1,3 +1,4 @@
+
 import csv
 import json
 import logging
@@ -50,7 +51,7 @@ REAL_PAIRS = [
     "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD",
 ]
 OTC_PAIRS = [
-    "EURUSD-OTC", "GBPUSD-OTC","EURGBP-OTC"
+    "EURUSD-OTC","GBPUSD-OTC","EURGBP-OTC"
 ]
 PAIR_EMOJI = {
     "EURUSD": "🇪🇺 EUR/USD REAL", "GBPUSD": "🇬🇧 GBP/USD REAL", "EURGBP": "🇪🇺 EUR/GBP REAL",
