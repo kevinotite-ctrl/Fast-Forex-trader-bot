@@ -37,7 +37,7 @@ app = Flask(__name__)
 
 ENABLE_OTC = True
 AUTO_TRADE_ENABLED = False
-MAX_DAILY_TRADES = 100
+MAX_DAILY_TRADES = 30
 MIN_CONFIDENCE = 88.0
 
 REAL_NGN_BASE = 1400.0
@@ -50,7 +50,7 @@ REAL_PAIRS = [
     "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD",
 ]
 OTC_PAIRS = [
-    "EURUSD-OTC","GBPUSD-OTC","EURGBP-OTC"
+    "EURUSD-OTC", "GBPUSD-OTC"
 ]
 PAIR_EMOJI = {
     "EURUSD": "🇪🇺 EUR/USD REAL", "GBPUSD": "🇬🇧 GBP/USD REAL", "EURGBP": "🇪🇺 EUR/GBP REAL",
@@ -239,59 +239,6 @@ def get_lagos_day():
 def is_allowed(uid):
     return uid == OWNER_ID
 
-USERS_DB_FILE = "allowed_users.json"
-
-
-def _load_allowed_users() -> set:
-    users = {int(OWNER_ID)}
-    if os.path.exists(USERS_DB_FILE):
-        try:
-            with open(USERS_DB_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    for uid in data:
-                        users.add(int(uid))
-        except Exception as e:
-            print(f"Load allowed_users err: {e}")
-    return users
-
-
-def _save_allowed_users(users: set):
-    users = {int(u) for u in users} | {int(OWNER_ID)}
-    try:
-        with open(USERS_DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(list(users)), f, indent=2)
-    except Exception as e:
-        print(f"Save allowed_users err: {e}")
-
-
-ALLOWED_USERS = _load_allowed_users()
-
-
-def is_owner(user_id: int) -> bool:
-    return int(user_id) == int(OWNER_ID)
-
-
-def is_allowed(user_id: int) -> bool:
-    return int(user_id) in ALLOWED_USERS
-
-
-def add_allowed_user(user_id: int) -> bool:
-    uid = int(user_id)
-    if uid in ALLOWED_USERS:
-        return False
-    ALLOWED_USERS.add(uid)
-    _save_allowed_users(ALLOWED_USERS)
-    return True
-
-
-def remove_allowed_user(user_id: int) -> bool:
-    uid = int(user_id)
-    if uid == int(OWNER_ID) or uid not in ALLOWED_USERS:
-        return False
-    ALLOWED_USERS.remove(uid)
-    _save_allowed_users(ALLOWED_USERS)
-    return True
 
 def is_real_hours():
     try:
@@ -304,6 +251,7 @@ def is_real_hours():
         if now.weekday() >= 5:
             return False
         return 7 <= now.hour < 20
+
 
 def get_rest_remaining() -> float:
     with SESSION_LOCK:
@@ -1086,6 +1034,7 @@ def get_payout(pair):
     except Exception:
         return PAYOUT_CACHE.get(pair, 0.85)
 
+
 def get_candles(pair, size=60, count=100):
     client = get_active_client(OWNER_ID)
     if not client:
@@ -1103,6 +1052,7 @@ def get_candles(pair, size=60, count=100):
         except Exception:
             time.sleep(0.4)
     return None
+
 
 def calc_rsi(closes, period=7):
     delta = closes.diff()
@@ -1918,7 +1868,7 @@ QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
 QT_PRESETS_USD = [1, 2, 5, 10]
 QT_RECOVERY_MULT = 2.1
 QT_MAX_RECOVERY_NGN = 25000.0
-QT_MAX_RECOVERY_USD = 25000.0
+QT_MAX_RECOVERY_USD = 25.0
 
 
 def qt_is_otc(pair: str) -> bool:
@@ -2396,8 +2346,7 @@ def qt_custom_amount_step(m):
             parse_mode="Markdown",
         )
         bot.register_next_step_handler(retry, qt_custom_amount_step)
-        return
-
+        return.  
     msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
     qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
 
@@ -2890,6 +2839,7 @@ def handle_marathon_callback(call) -> bool:
 
     return False
 
+
 # =========================================================
 # MULTI-ACCOUNT LOGIN & SWITCHER COMMANDS
 # =========================================================
@@ -3098,6 +3048,7 @@ def main_menu_keyboard():
     )
     return mk
 
+
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(m):
     if not is_allowed(m.from_user.id):
@@ -3108,6 +3059,7 @@ def cmd_start(m):
         parse_mode="Markdown",
         reply_markup=main_menu_keyboard()
     )
+
 
 @bot.message_handler(commands=["practice"])
 def cmd_practice(m):
@@ -3217,446 +3169,6 @@ def cmd_ready(m):
     send_photo_to_channel_sync(READY_PHOTO, get_ready_text())
     bot.reply_to(m, "✅ Ready checklist posted to channel.")
 
-# =========================================================
-# ACCOUNT SWITCHING (FIXED) & OWNER USER MANAGEMENT
-# =========================================================
-def switch_iq_balance_mode(cid: int, target_mode: str) -> tuple:
-    """Safely switch active IQ Option client between REAL and PRACTICE."""
-    mode = str(target_mode).strip().upper()
-    if mode not in ("REAL", "PRACTICE"):
-        return False, "Invalid account mode."
-
-    if cid in ACTIVE_MARATHONS:
-        return False, "Stop active OTC Marathon before switching accounts."
-
-    client = get_active_client(cid)
-    if not client:
-        return False, "No IQ Option account connected. Use /connect first."
-
-    try:
-        with IQ_LOCK:
-            logging.disable(logging.CRITICAL)
-            client.change_balance(mode)
-            time.sleep(0.4)
-            bal = float(client.get_balance() or 0.0)
-            curr = ""
-            if hasattr(client, "get_currency"):
-                try:
-                    curr = str(client.get_currency() or "").upper()
-                except Exception:
-                    curr = ""
-
-        OTC_MARTI["bal"] = mode
-        if curr:
-            OTC_MARTI["currency"] = curr
-        else:
-            OTC_MARTI["currency"] = "NGN" if mode == "REAL" else "USD"
-
-        if "sync_currency_config" in globals() and callable(globals()["sync_currency_config"]):
-            sync_currency_config()
-
-        if "USER_ACCOUNTS" in globals() and isinstance(USER_ACCOUNTS, dict):
-            if cid in USER_ACCOUNTS and isinstance(USER_ACCOUNTS[cid], dict):
-                USER_ACCOUNTS[cid]["mode"] = mode
-
-        return True, f"Switched to {mode} ({OTC_MARTI['currency']}) — Balance: {format_money(bal)}"
-    except Exception as e:
-        return False, f"Switch error: {e}"
-
-
-def render_user_manager(chat_id: int, message_id: int = None):
-    if not is_owner(chat_id):
-        bot.send_message(chat_id, "⛔ Owner only.")
-        return
-
-    sorted_users = sorted(ALLOWED_USERS)
-    lines = []
-    kb = types.InlineKeyboardMarkup()
-
-    for uid in sorted_users:
-        if uid == int(OWNER_ID):
-            lines.append(f"• `{uid}` 👑 *(Owner)*")
-        else:
-            lines.append(f"• `{uid}` ✅ *(Authorized)*")
-            kb.add(types.InlineKeyboardButton(f"🗑 Remove {uid}", callback_data=f"usr_del:{uid}"))
-
-    kb.row(
-        types.InlineKeyboardButton("➕ Add User ID", callback_data="usr_add_prompt"),
-        types.InlineKeyboardButton("🔄 Refresh", callback_data="usr_manage"),
-    )
-    kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-
-    text = (
-        "👥 **BOT USER ACCESS CONTROL**\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"**Authorized Users (`{len(sorted_users)}`):**\n"
-        + "\n".join(lines)
-        + "\n\nTap **➕ Add User ID** to grant access or **🗑 Remove** to revoke access."
-    )
-
-    if message_id:
-        try:
-            bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown", reply_markup=kb)
-            return
-        except Exception:
-            pass
-    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
-
-
-def _handle_add_user_input(message, panel_msg_id: int = None):
-    if not is_owner(message.from_user.id):
-        return
-    cid = message.chat.id
-    raw = (message.text or "").strip()
-
-    # Support forwarded message or numeric Telegram User ID
-    target_uid = None
-    if getattr(message, "forward_from", None):
-        target_uid = int(message.forward_from.id)
-    else:
-        try:
-            target_uid = int(raw)
-        except ValueError:
-            target_uid = None
-
-    if not target_uid or target_uid <= 0:
-        bot.send_message(
-            cid,
-            "⚠️ Invalid User ID. Send a numeric Telegram ID (e.g. `123456789`) or forward a message from that user.",
-            parse_mode="Markdown",
-        )
-        return
-
-    added = add_allowed_user(target_uid)
-    if added:
-        bot.send_message(cid, f"✅ User `{target_uid}` has been **added** to the bot.", parse_mode="Markdown")
-    else:
-        bot.send_message(cid, f"ℹ️ User `{target_uid}` is already authorized.", parse_mode="Markdown")
-
-    render_user_manager(cid, panel_msg_id)
-
-
-@bot.message_handler(commands=["users"])
-def cmd_manage_users(m):
-    if not is_owner(m.from_user.id):
-        return
-    render_user_manager(m.chat.id)
-
-
-@bot.message_handler(commands=["adduser"])
-def cmd_add_user(m):
-    if not is_owner(m.from_user.id):
-        return
-    parts = (m.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        bot.send_message(m.chat.id, "Usage: `/adduser 123456789`", parse_mode="Markdown")
-        return
-    uid = int(parts[1])
-    if add_allowed_user(uid):
-        bot.send_message(m.chat.id, f"✅ Added user `{uid}`.", parse_mode="Markdown")
-    else:
-        bot.send_message(m.chat.id, f"ℹ️ User `{uid}` is already in the list.", parse_mode="Markdown")
-
-
-@bot.message_handler(commands=["removeuser"])
-def cmd_remove_user(m):
-    if not is_owner(m.from_user.id):
-        return
-    parts = (m.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        bot.send_message(m.chat.id, "Usage: `/removeuser 123456789`", parse_mode="Markdown")
-        return
-    uid = int(parts[1])
-    if uid == int(OWNER_ID):
-        bot.send_message(m.chat.id, "⛔ You cannot remove the owner account.")
-        return
-    if remove_allowed_user(uid):
-        bot.send_message(m.chat.id, f"🗑 Removed user `{uid}`.", parse_mode="Markdown")
-    else:
-        bot.send_message(m.chat.id, f"⚠️ User `{uid}` was not found in the list.", parse_mode="Markdown")
-
-
-@bot.callback_query_handler(
-    func=lambda call: (
-        (call.data or "") in (
-            "switch_real",
-            "switch_practice",
-            "switch_account",
-            "toggle_account",
-            "bal_real",
-            "bal_practice",
-            "usr_manage",
-            "usr_add_prompt",
-        )
-        or (call.data or "").startswith("switch_bal:")
-        or (call.data or "").startswith("acc_switch:")
-        or (call.data or "").startswith("usr_del:")
-    )
-)
-def handle_account_and_user_callbacks(call):
-    cid = call.message.chat.id
-    mid = call.message.message_id
-    data = call.data or ""
-
-    if not is_allowed(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔ Unauthorized", show_alert=True)
-        return
-
-    try:
-        bot.clear_step_handler_by_chat_id(cid)
-    except Exception:
-        pass
-
-    # --- Account Mode Switching ---
-    if data in ("switch_real", "switch_practice", "switch_account", "toggle_account", "bal_real", "bal_practice") or data.startswith("switch_bal:"):
-        if data.startswith("switch_bal:"):
-            target_mode = data.split(":", 1)[1].upper()
-        elif data in ("switch_real", "bal_real"):
-            target_mode = "REAL"
-        elif data in ("switch_practice", "bal_practice"):
-            target_mode = "PRACTICE"
-        else:
-            curr_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
-            target_mode = "PRACTICE" if curr_mode == "REAL" else "REAL"
-
-        ok, msg = switch_iq_balance_mode(cid, target_mode)
-        bot.answer_callback_query(call.id, msg[:190], show_alert=not ok)
-
-        if ok:
-            if "send_main_dashboard" in globals() and callable(globals()["send_main_dashboard"]):
-                send_main_dashboard(cid, edit_msg_id=mid)
-            elif "render_main_menu" in globals() and callable(globals()["render_main_menu"]):
-                render_main_menu(cid, mid)
-            else:
-                bot.send_message(cid, f"✅ {msg}")
-        return
-
-    # --- Saved Account Slot Switching ---
-    if data.startswith("acc_switch:"):
-        slot_key = data.split(":", 1)[1]
-        if "switch_saved_account" in globals() and callable(globals()["switch_saved_account"]):
-            ok, msg = switch_saved_account(cid, slot_key)
-            bot.answer_callback_query(call.id, msg[:190], show_alert=not ok)
-            if ok and "send_main_dashboard" in globals():
-                send_main_dashboard(cid, edit_msg_id=mid)
-        else:
-            bot.answer_callback_query(call.id, "Use /connect to link another account.", show_alert=True)
-        return
-
-    # --- Owner User Management ---
-    if not is_owner(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔ Owner only", show_alert=True)
-        return
-
-    if data == "usr_manage":
-        bot.answer_callback_query(call.id)
-        render_user_manager(cid, mid)
-        return
-
-    if data == "usr_add_prompt":
-        bot.answer_callback_query(call.id)
-        prompt = bot.send_message(
-            cid,
-            "➕ Send the **Telegram User ID** to add (e.g. `123456789`) or forward a message from that user:",
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(prompt, lambda m: _handle_add_user_input(m, mid))
-        return
-
-    if data.startswith("usr_del:"):
-        uid = int(data.split(":", 1)[1])
-        if remove_allowed_user(uid):
-            bot.answer_callback_query(call.id, f"Removed {uid}")
-        else:
-            bot.answer_callback_query(call.id, "Cannot remove user", show_alert=True)
-        render_user_manager(cid, mid)
-        return
-
-# =========================================================
-# MULTI-ACCOUNT LOGIN (/connect) & ACCOUNT SWITCHER (/accounts)
-# =========================================================
-def render_accounts_panel(cid: int, message_id: int = None):
-    db = _load_accounts_db()
-    user_record = db.get(str(cid), {"active_email": "", "accounts": {}})
-    accounts = user_record.get("accounts", {})
-    active_email = (ACTIVE_CLIENTS.get(cid, {}).get("email") or user_record.get("active_email") or "").lower()
-    active_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
-
-    kb = types.InlineKeyboardMarkup()
-    lines = []
-
-    if not accounts:
-        lines.append("_No saved IQ Option accounts yet._")
-    else:
-        for idx, (em, info) in enumerate(accounts.items(), start=1):
-            is_cur = (em.lower() == active_email)
-            badge = "🟢 ACTIVE" if is_cur else "⚪ Saved"
-            lines.append(f"{idx}. `{em}` — {badge}")
-            if not is_cur:
-                kb.add(types.InlineKeyboardButton(f"🔄 Switch to {em}", callback_data=f"iq_use:{em}"))
-            kb.add(types.InlineKeyboardButton(f"🗑 Forget {em}", callback_data=f"iq_del:{em}"))
-
-    kb.row(
-        types.InlineKeyboardButton("➕ Login Another Account", callback_data="iq_login_new"),
-    )
-    kb.row(
-        types.InlineKeyboardButton("💰 REAL Mode", callback_data="switch_bal:REAL"),
-        types.InlineKeyboardButton("🧪 PRACTICE Mode", callback_data="switch_bal:PRACTICE"),
-    )
-    kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-
-    text = (
-        "🔐 **IQ OPTION ACCOUNT MANAGER**\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"**Active Account:** `{active_email or 'None'}` (`{active_mode}`)\n\n"
-        + "\n".join(lines)
-        + "\n\nTap **➕ Login Another Account** to connect a different email, or tap a saved account to switch."
-    )
-
-    if message_id:
-        try:
-            bot.edit_message_text(chat_id=cid, message_id=message_id, text=text, parse_mode="Markdown", reply_markup=kb)
-            return
-        except Exception:
-            pass
-    bot.send_message(cid, text, parse_mode="Markdown", reply_markup=kb)
-
-
-def _step_receive_iq_email(message, panel_msg_id: int = None):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = message.chat.id
-    email = (message.text or "").strip()
-    if "@" not in email or "." not in email:
-        bot.send_message(cid, "⚠️ Invalid email format. Tap **➕ Login Another Account** and try again.", parse_mode="Markdown")
-        return
-
-    prompt = bot.send_message(
-        cid,
-        f"🔑 Enter the IQ Option **password** for `{email}`:\n_(Your message will be deleted immediately after reading.)_",
-        parse_mode="Markdown",
-    )
-    bot.register_next_step_handler(prompt, lambda m: _step_receive_iq_password(m, email, panel_msg_id))
-
-
-def _step_receive_iq_password(message, email: str, panel_msg_id: int = None):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = message.chat.id
-    password = (message.text or "").strip()
-
-    # Delete password message from chat history for security
-    try:
-        bot.delete_message(cid, message.message_id)
-    except Exception:
-        pass
-
-    if not password:
-        bot.send_message(cid, "⚠️ Empty password. Login cancelled.")
-        return
-
-    wait_msg = bot.send_message(cid, f"⏳ Connecting to `{email}`...", parse_mode="Markdown")
-    curr_mode = str(OTC_MARTI.get("bal", "PRACTICE")).upper()
-
-    def _login_worker():
-        ok, info_msg = connect_iq_credentials(cid, email, password, mode=curr_mode)
-        prefix = "✅" if ok else "❌"
-        try:
-            bot.edit_message_text(f"{prefix} {info_msg}", cid, wait_msg.message_id, parse_mode="Markdown")
-        except Exception:
-            bot.send_message(cid, f"{prefix} {info_msg}", parse_mode="Markdown")
-        if ok:
-            render_accounts_panel(cid, panel_msg_id)
-
-    threading.Thread(target=_login_worker, daemon=True).start()
-
-
-@bot.message_handler(commands=["connect"])
-def cmd_connect_iq(m):
-    if not is_allowed(m.from_user.id):
-        return
-    cid = m.chat.id
-    try:
-        bot.clear_step_handler_by_chat_id(cid)
-    except Exception:
-        pass
-    prompt = bot.send_message(cid, "📧 Send the IQ Option **email address** you want to log into:", parse_mode="Markdown")
-    bot.register_next_step_handler(prompt, lambda msg: _step_receive_iq_email(msg, None))
-
-
-@bot.message_handler(commands=["accounts"])
-def cmd_accounts_iq(m):
-    if not is_allowed(m.from_user.id):
-        return
-    render_accounts_panel(m.chat.id)
-
-
-@bot.callback_query_handler(
-    func=lambda call: (
-        (call.data or "") in ("iq_login_new", "accounts_menu", "manage_accounts")
-        or (call.data or "").startswith("iq_use:")
-        or (call.data or "").startswith("iq_del:")
-    )
-)
-def handle_multi_account_callbacks(call):
-    cid = call.message.chat.id
-    mid = call.message.message_id
-    data = call.data or ""
-
-    if not is_allowed(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔ Unauthorized", show_alert=True)
-        return
-
-    try:
-        bot.clear_step_handler_by_chat_id(cid)
-    except Exception:
-        pass
-
-    if data in ("accounts_menu", "manage_accounts"):
-        bot.answer_callback_query(call.id)
-        render_accounts_panel(cid, mid)
-        return
-
-    if data == "iq_login_new":
-        bot.answer_callback_query(call.id)
-        prompt = bot.send_message(cid, "📧 Send the IQ Option **email address** you want to log into:", parse_mode="Markdown")
-        bot.register_next_step_handler(prompt, lambda msg: _step_receive_iq_email(msg, mid))
-        return
-
-    if data.startswith("iq_use:"):
-        target_email = data.split(":", 1)[1].strip().lower()
-        db = _load_accounts_db()
-        acc = db.get(str(cid), {}).get("accounts", {}).get(target_email)
-        if not acc:
-            bot.answer_callback_query(call.id, "Account credentials not found.", show_alert=True)
-            return
-
-        bot.answer_callback_query(call.id, f"Switching to {target_email}...")
-        curr_mode = str(OTC_MARTI.get("bal", acc.get("mode", "PRACTICE"))).upper()
-
-        def _switch_worker():
-            ok, info_msg = connect_iq_credentials(cid, acc["email"], acc["password"], mode=curr_mode)
-            bot.send_message(cid, f"{'✅' if ok else '❌'} {info_msg}", parse_mode="Markdown")
-            render_accounts_panel(cid, mid)
-
-        threading.Thread(target=_switch_worker, daemon=True).start()
-        return
-
-    if data.startswith("iq_del:"):
-        target_email = data.split(":", 1)[1].strip().lower()
-        db = _load_accounts_db()
-        user_rec = db.get(str(cid), {})
-        if target_email in user_rec.get("accounts", {}):
-            del user_rec["accounts"][target_email]
-            if user_rec.get("active_email") == target_email:
-                user_rec["active_email"] = ""
-            db[str(cid)] = user_rec
-            _save_accounts_db(db)
-            bot.answer_callback_query(call.id, f"Removed {target_email}")
-        else:
-            bot.answer_callback_query(call.id, "Already removed")
-        render_accounts_panel(cid, mid)
-        return
 
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(c):
@@ -4129,4 +3641,4 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_polling, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port) 
