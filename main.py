@@ -886,6 +886,7 @@ def save_user_account(cid: int, email: str, password: str, client, mode: str = N
     IQ_CONNECTED = True
     try:
         client.change_balance(chosen_mode)
+        sync_live_otc_actives(client)
         time.sleep(0.3)
         bal = float(client.get_balance() or 0.0)
         STATS["real_balance"] = bal
