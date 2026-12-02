@@ -2557,6 +2557,153 @@ def qt_custom_amount_step(m):
     msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
     qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
 
+COPY_SUBSCRIBERS = {}  # chat_id (int) -> {"enabled": bool, "stake": float or None, "risk_pct": float}
+_COPY_LOCK = threading.RLock()
+
+
+def is_copy_trading_enabled(chat_id: int) -> bool:
+    with _COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.get(int(chat_id))
+        return bool(cfg and cfg.get("enabled"))
+
+
+def toggle_copy_trading(chat_id: int) -> bool:
+    cid = int(chat_id)
+    with _COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.setdefault(cid, {"enabled": False, "stake": None, "risk_pct": 0.02})
+        cfg["enabled"] = not cfg["enabled"]
+        return cfg["enabled"]
+
+
+def set_copy_stake(chat_id: int, stake: float):
+    cid = int(chat_id)
+    with _COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.setdefault(cid, {"enabled": True, "stake": None, "risk_pct": 0.02})
+        cfg["stake"] = float(stake)
+        cfg["enabled"] = True
+
+
+def _resolve_copy_stake(chat_id: int, balance: float) -> float:
+    with _COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.get(int(chat_id), {})
+        fixed = cfg.get("stake")
+        risk_pct = float(cfg.get("risk_pct", 0.02))
+
+    cur = get_user_currency(chat_id)
+    min_stake = 500.0 if cur == "NGN" else 1.0
+    if fixed is not None and float(fixed) > 0:
+        raw = float(fixed)
+    else:
+        raw = max(min_stake, float(balance) * risk_pct)
+
+    raw = min(raw, float(balance) * 0.25)
+    return round(raw, 0) if cur == "NGN" else round(raw, 2)
+
+
+def _execute_subscriber_copy_trade(
+    sub_chat_id: int,
+    pair: str,
+    direction: str,
+    expiry_sec: int,
+    leader_name: str = "Leader",
+):
+    """Runs inside a daemon thread per subscriber when you execute a Quick Trade."""
+    client = get_active_client(sub_chat_id)
+    if not client:
+        bot.send_message(
+            sub_chat_id,
+            "⚠️ **Copy Trade Skipped:** Your IQ Option account is disconnected. Log in again to resume copying.",
+            parse_mode="Markdown",
+        )
+        return
+
+    bal = get_user_balance(sub_chat_id)
+    stake = _resolve_copy_stake(sub_chat_id, bal)
+    if bal < stake or stake <= 0:
+        bot.send_message(
+            sub_chat_id,
+            f"⚠️ **Copy Trade Skipped:** Insufficient balance (`{format_user_money(sub_chat_id, bal)}`).",
+            parse_mode="Markdown",
+        )
+        return
+
+    payout_rate = float(get_payout(pair) or 0.85)
+    ok, order_id, is_digital, msg = _marathon_execute_trade(
+        sub_chat_id, pair, direction, stake, expiry_sec
+    )
+    if not ok or not order_id:
+        bot.send_message(
+            sub_chat_id,
+            f"⚠️ **Copy Trade Rejected** on `{pair}`: {msg}",
+            parse_mode="Markdown",
+        )
+        return
+
+    exp_txt = _marathon_format_expiry(expiry_sec)
+    live_msg = bot.send_message(
+        sub_chat_id,
+        f"📡 **COPY TRADE EXECUTED**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"👤 **Copied From:** `{leader_name}`\n"
+        f"📊 **Pair:** `{pair}` (`{direction}`)\n"
+        f"⏱ **Expiry:** `{exp_txt}`\n"
+        f"💵 **Your Stake:** `{format_user_money(sub_chat_id, stake)}`\n"
+        f"⏳ **Status:** Waiting for settlement...",
+        parse_mode="Markdown",
+    )
+
+    status, pnl = _marathon_wait_result(
+        sub_chat_id,
+        order_id,
+        expiry_sec,
+        stake,
+        payout_rate,
+        is_digital,
+        max_wait_sec=max(240, int(expiry_sec) + 180),
+    )
+    new_bal = get_user_balance(sub_chat_id)
+
+    if status == "WIN" and pnl > 0:
+        result_line = f"✅ **WIN** `+{format_user_money(sub_chat_id, pnl)}`"
+    elif status == "WIN" and pnl == 0:
+        result_line = "⚖️ **TIE** (Stake returned)"
+    else:
+        result_line = f"❌ **LOSS** `-{format_user_money(sub_chat_id, stake)}`"
+
+    try:
+        bot.edit_message_text(
+            chat_id=sub_chat_id,
+            message_id=live_msg.message_id,
+            text=(
+                f"📡 **COPY TRADE RESULT**\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📊 **Pair:** `{pair}` (`{direction}` | `{exp_txt}`)\n"
+                f"💵 **Stake:** `{format_user_money(sub_chat_id, stake)}`\n"
+                f"🏁 **Outcome:** {result_line}\n"
+                f"💰 **New Balance:** `{format_user_money(sub_chat_id, new_bal)}`"
+            ),
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
+
+def broadcast_quick_trade(leader_chat_id: int, pair: str, direction: str, expiry_sec: int):
+    """Call this immediately after YOUR Quick Trade order succeeds."""
+    if int(leader_chat_id) != int(OWNER_ID):
+        return
+
+    with _COPY_LOCK:
+        targets = [
+            cid for cid, cfg in COPY_SUBSCRIBERS.items()
+            if cfg.get("enabled") and int(cid) != int(leader_chat_id)
+        ]
+
+    for sub_cid in targets:
+        threading.Thread(
+            target=_execute_subscriber_copy_trade,
+            args=(sub_cid, pair, direction, int(expiry_sec), "Admin Quick Trade"),
+            daemon=True,
+        ).start()
 
 # =========================================================
 # OTC-ONLY MARATHON AUTO-TRADING MODULE (STANDALONE STRATEGY LOOP)
