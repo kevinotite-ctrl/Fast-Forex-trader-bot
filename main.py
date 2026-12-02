@@ -40,7 +40,7 @@ app = Flask(__name__)
 
 ENABLE_OTC = True
 AUTO_TRADE_ENABLED = False
-MAX_DAILY_TRADES = 500
+MAX_DAILY_TRADES = 30
 MIN_CONFIDENCE = 88.0
 
 REAL_NGN_BASE = 1400.0
@@ -53,7 +53,7 @@ REAL_PAIRS = [
     "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD",
 ]
 OTC_PAIRS = [
-    "EURUSD-OTC","GBPUSD-OTC","EURGBP-OTC"
+    "EURUSD-OTC", "GBPUSD-OTC"
 ]
 PAIR_EMOJI = {
     "EURUSD": "🇪🇺 EUR/USD REAL", "GBPUSD": "🇬🇧 GBP/USD REAL", "EURGBP": "🇪🇺 EUR/GBP REAL",
@@ -200,7 +200,13 @@ MARATHON_EXPIRY_OPTIONS = [
 MARATHON_DEFAULT_OTC_PAIRS = [
     "EURUSD-OTC",
     "GBPUSD-OTC",
-    "EURGBP-OTC"
+    "USDJPY-OTC",
+    "AUDUSD-OTC",
+    "USDCAD-OTC",
+    "EURJPY-OTC",
+    "GBPJPY-OTC",
+    "NZDUSD-OTC",
+    "USDCHF-OTC",
 ]
 
 
@@ -413,16 +419,26 @@ def finish_trading_session_and_rest(rest_seconds: int = POST_SESSION_REST_SEC):
     clear_signal()
 
 
-def get_mode_text():
+def get_mode_text(cid: int = OWNER_ID):
+    target_cid = int(cid) if cid is not None else int(OWNER_ID)
     sync_currency_config()
     mode = "AUTO-TRADE" if AUTO_TRADE_ENABLED else "MANUAL SIGNAL"
-    bal = f"{OTC_MARTI['bal']} ({OTC_MARTI['currency']})"
+    bal_mode = get_user_mode(target_cid)
+    cur = get_user_currency(target_cid)
+    bal = f"{bal_mode} ({cur})"
     otc_txt = "OTC: ON" if ENABLE_OTC else "OTC: OFF"
     sess = "REAL SIGNAL (7AM-8PM)" if is_real_hours() else "OUTSIDE REAL HOURS (7AM-8PM)"
     rest_rem = int(get_rest_remaining())
     rest_txt = f" | REST {rest_rem}s" if rest_rem > 0 else ""
-    acc_email = get_active_email(OWNER_ID)
-    acc_txt = f" | ACC: {acc_email}" if acc_email else ""
+
+    acc_email = get_active_email(target_cid)
+    if acc_email:
+        acc_txt = f" | ACC: {acc_email}"
+    elif target_cid == int(OWNER_ID):
+        acc_txt = " | ACC: Not connected"
+    else:
+        acc_txt = " | ACC: Not logged in (use /connect)"
+
     return f"{mode} | {otc_txt} | {bal} | {sess}{rest_txt}{acc_txt}"
 
 
@@ -860,7 +876,7 @@ def get_ready_text():
 
 ⏰ Time: {now.strftime('%A, %d %b %Y - %H:%M WAT')}
 ⏰ Session: {sn}
-📊 Mode: {get_mode_text()}
+📊 Mode: {get_mode_text(OWNER_ID)}
 📰 News: {news_txt}
 📅 Today: {STATS['daily_trades']}/{MAX_DAILY_TRADES} Trades Used
 
@@ -2439,7 +2455,7 @@ def _execute_subscriber_copy_trade(sub_cid: int, pair: str, direction: str, dura
     if not client:
         bot.send_message(
             target_cid,
-            "⚠️ **Copy Trade Skipped:** Your IQ Option account is not connected. Use `/login` or `/accounts`.",
+            "⚠️ **Copy Trade Skipped:** Your IQ Option account is not connected. Use `/connect` or `/login`.",
             parse_mode="Markdown",
         )
         return
@@ -2551,6 +2567,8 @@ def render_copy_trade_menu(cid: int, mid: int):
     )
 
     mk = types.InlineKeyboardMarkup(row_width=1)
+    if not client:
+        mk.add(types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"))
     mk.add(
         types.InlineKeyboardButton(
             "🔴 Turn OFF Copy Trade" if enabled else "🟢 Turn ON Copy Trade",
@@ -2598,7 +2616,7 @@ def handle_copy_trade_callback(call) -> bool:
 
     if data == "copy_trade_toggle":
         if not get_active_client(cid):
-            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            bot.answer_callback_query(call.id, "Connect your IQ Option account first (/connect)!", show_alert=True)
             return True
         state = toggle_copy_trading(cid)
         bot.answer_callback_query(call.id, "Copy Trading ON!" if state else "Copy Trading OFF.")
@@ -2607,7 +2625,7 @@ def handle_copy_trade_callback(call) -> bool:
 
     if data == "copy_trade_set_stake":
         if not get_active_client(cid):
-            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            bot.answer_callback_query(call.id, "Connect your IQ Option account first (/connect)!", show_alert=True)
             return True
         bot.answer_callback_query(call.id)
         cur = get_user_currency(cid)
@@ -3629,7 +3647,7 @@ def handle_marathon_callback(call) -> bool:
             bot.answer_callback_query(call.id, "Marathon already running!")
             return True
         if not get_active_client(cid):
-            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            bot.answer_callback_query(call.id, "Connect your IQ Option account first (/connect)!", show_alert=True)
             return True
         bal = float(get_real_balance(cid=cid) or 0.0)
         eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
@@ -3656,14 +3674,14 @@ def handle_marathon_callback(call) -> bool:
 # =========================================================
 # MULTI-ACCOUNT LOGIN, LOGOUT & SWITCHER COMMANDS
 # =========================================================
-@bot.message_handler(commands=["login", "addaccount"])
+@bot.message_handler(commands=["connect", "login", "addaccount"])
 def cmd_login(m):
     if not is_allowed(m.from_user.id):
         return
     msg = bot.send_message(
         m.chat.id,
-        "📧 **Login to an IQ Option Account**\n"
-        "Enter the **IQ Option email** (or `/cancel` to abort):",
+        "🔐 **Connect Your IQ Option Account**\n"
+        "Enter **your IQ Option email** (or `/cancel` to abort):",
         parse_mode="Markdown",
     )
     bot.register_next_step_handler(msg, _login_email_step)
@@ -3749,7 +3767,7 @@ def _login_password_step(m, email: str):
         else:
             try:
                 bot.edit_message_text(
-                    f"❌ **Login Failed for `{email}`**\nReason: `{reason}`\nSend `/login` to try again.",
+                    f"❌ **Login Failed for `{email}`**\nReason: `{reason}`\nSend `/connect` or `/login` to try again.",
                     cid,
                     status_msg.message_id,
                     parse_mode="Markdown",
@@ -3791,21 +3809,30 @@ def cmd_logout(m):
         db[str(cid)]["active_email"] = ""
         _save_accounts_db(db)
 
-    bot.send_message(cid, "🚪 Logged out of IQ Option. Use `/login` or `/start` to connect again.", parse_mode="Markdown")
+    bot.send_message(cid, "🚪 Logged out of IQ Option. Use `/connect` or `/start` to connect again.", parse_mode="Markdown")
 
 
 def render_accounts_menu(cid: int, mid: int = None):
     target_cid = int(cid)
     ud = user_accounts.get(target_cid)
     if not ud or not ud.get("accounts"):
-        txt = "⚠️ No accounts logged in yet. Send `/login` to add an IQ Option account."
+        txt = (
+            "🔐 **No IQ Option Account Connected**\n\n"
+            "Log in with **your own** IQ Option email and password to trade, run OTC Marathon, or use Copy Trade.\n"
+            "You can also send `/connect` or `/login` anytime."
+        )
+        mk = types.InlineKeyboardMarkup(row_width=1)
+        mk.add(
+            types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"),
+            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+        )
         if mid:
             try:
-                bot.edit_message_text(txt, target_cid, mid, parse_mode="Markdown")
+                bot.edit_message_text(txt, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
                 return
             except Exception:
                 pass
-        bot.send_message(target_cid, txt, parse_mode="Markdown")
+        bot.send_message(target_cid, txt, parse_mode="Markdown", reply_markup=mk)
         return
 
     active_email = ud.get("active")
@@ -3975,7 +4002,7 @@ def main_menu_keyboard(cid: int = OWNER_ID):
     target_cid = int(cid)
     mk = types.InlineKeyboardMarkup(row_width=2)
     auto_lbl = "🤖 Auto-Trade: ON" if AUTO_TRADE_ENABLED else "🤖 Auto-Trade: OFF"
-    bal_lbl = f"💼 Account: {OTC_MARTI['bal']} ({OTC_MARTI['currency']})"
+    bal_lbl = f"💼 Account: {get_user_mode(target_cid)} ({get_user_currency(target_cid)})"
     otc_lbl = "⚡ OTC: ON" if ENABLE_OTC else "⚡ OTC: OFF"
     copy_lbl = "📡 Copy Trade: ON" if is_copy_trading_enabled(target_cid) else "📡 Copy Trade: OFF"
     mk.add(
@@ -4002,6 +4029,8 @@ def main_menu_keyboard(cid: int = OWNER_ID):
         types.InlineKeyboardButton("🧠 AI Brain", callback_data="brain_btn"),
         types.InlineKeyboardButton("👤 Accounts", callback_data="acc_menu"),
     )
+    if not get_active_email(target_cid):
+        mk.add(types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"))
     mk.add(types.InlineKeyboardButton("⚙️ Settings", callback_data="settings"))
     if is_owner(target_cid):
         mk.add(types.InlineKeyboardButton("👥 Users", callback_data="usr_manage"))
@@ -4012,11 +4041,13 @@ def main_menu_keyboard(cid: int = OWNER_ID):
 def cmd_start(m):
     if not is_allowed(m.from_user.id):
         return
+    cid = int(m.chat.id)
+    login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
     bot.send_message(
-        m.chat.id,
-        f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
+        cid,
+        f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
         parse_mode="Markdown",
-        reply_markup=main_menu_keyboard(m.chat.id)
+        reply_markup=main_menu_keyboard(cid)
     )
 
 
@@ -4075,14 +4106,15 @@ def cmd_manual(m):
 def cmd_status(m):
     if not is_allowed(m.from_user.id):
         return
+    cid = int(m.chat.id)
     sync_currency_config()
     total = STATS["wins"] + STATS["loss"]
     wr = (STATS["wins"] / total * 100.0) if total else 0.0
     rest_rem = int(get_rest_remaining())
     rest_line = f"\n⏳ Post-Session Rest Remaining: `{rest_rem}s`" if rest_rem > 0 else ""
     bot.send_message(
-        m.chat.id,
-        f"📊 **STATUS**\n📍 `{get_mode_text()}`\n🏅 Wins: {STATS['wins']} | ❌ Loss: {STATS['loss']} ({wr:.1f}%)\n"
+        cid,
+        f"📊 **STATUS**\n📍 `{get_mode_text(cid)}`\n🏅 Wins: {STATS['wins']} | ❌ Loss: {STATS['loss']} ({wr:.1f}%)\n"
         f"🔢 Daily Trades: {STATS['daily_trades']}/{MAX_DAILY_TRADES}\n"
         f"💵 Current Stake: `{format_money(get_current_stake())}` (`{get_martingale_sequence_str()}`)\n"
         f"📉 Martingale Streak: {OTC_MARTI['loss_streak']}/4{rest_line}",
@@ -4270,8 +4302,9 @@ def on_callback(c):
     if data == "qt_home":
         QT_STATE.pop(cid, None)
         bot.answer_callback_query(c.id, "Main Menu")
+        login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
         bot.edit_message_text(
-            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
+            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
             cid,
             c.message.message_id,
             parse_mode="Markdown",
@@ -4613,7 +4646,7 @@ def on_callback(c):
         bot.send_message(
             cid,
             f"⚙️ **SETTINGS**\n"
-            f"• Mode: `{get_mode_text()}`\n"
+            f"• Mode: `{get_mode_text(cid)}`\n"
             f"• Base Stake: `{format_money(OTC_MARTI['base'])}`\n"
             f"• Martingale: `{get_martingale_sequence_str()}`\n"
             f"• Min Confidence: `{MIN_CONFIDENCE:.0f}%`\n"
