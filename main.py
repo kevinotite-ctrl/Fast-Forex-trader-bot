@@ -26,6 +26,9 @@ OWNER_ID = int(os.getenv("OWNER_ID", "8659453018"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@KEVINTRAILBLAZE")
 LAGOS_TZ = pytz.timezone("Africa/Lagos")
 
+USERS_DB_FILE = "allowed_users.json"
+ACCOUNTS_DB_FILE = "iq_accounts.json"
+
 WELCOME_PHOTO = "https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=1080&q=80"
 INTRO_PHOTO = "https://images.unsplash.com/photo-1621761191319-c6fb62004040?w=1080&q=80"
 READY_PHOTO = "https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=1080&q=80"
@@ -38,7 +41,7 @@ app = Flask(__name__)
 
 ENABLE_OTC = True
 AUTO_TRADE_ENABLED = False
-MAX_DAILY_TRADES = 100
+MAX_DAILY_TRADES = 200
 MIN_CONFIDENCE = 88.0
 
 REAL_NGN_BASE = 1400.0
@@ -127,12 +130,13 @@ INTRO_TEXT = (
 STATS = {"balance": 0.0, "real_balance": 0.0, "wins": 0, "loss": 0, "streak": 0, "daily_trades": 0, "daily_date": ""}
 user_states = {}
 AUTO_STATE = {}
-IQ_LOCK = threading.Lock()
+IQ_LOCK = threading.RLock()
 SIGNAL_LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
 IQ_CONNECTED = False
 iq = None
 
+ACTIVE_CLIENTS = {}
 user_accounts = {}
 
 PAYOUT_CACHE = {}
@@ -193,6 +197,114 @@ MARATHON_RISK_PRESETS = {
 }
 
 
+# =========================================================
+# PERSISTENT USERS & MULTI-ACCOUNT HELPERS
+# =========================================================
+def _load_allowed_users() -> set:
+    users = {int(OWNER_ID)}
+    if os.path.exists(USERS_DB_FILE):
+        try:
+            with open(USERS_DB_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    for uid in data:
+                        users.add(int(uid))
+        except Exception as e:
+            print(f"Load allowed_users err: {e}")
+    return users
+
+
+def _save_allowed_users(users: set):
+    clean = sorted({int(u) for u in users} | {int(OWNER_ID)})
+    try:
+        with open(USERS_DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(clean, f, indent=2)
+    except Exception as e:
+        print(f"Save allowed_users err: {e}")
+
+
+ALLOWED_USERS = _load_allowed_users()
+
+
+def is_owner(uid) -> bool:
+    try:
+        return int(uid) == int(OWNER_ID)
+    except Exception:
+        return False
+
+
+def is_allowed(uid) -> bool:
+    try:
+        return int(uid) in ALLOWED_USERS
+    except Exception:
+        return False
+
+
+def add_allowed_user(uid) -> bool:
+    u = int(uid)
+    if u in ALLOWED_USERS:
+        return False
+    ALLOWED_USERS.add(u)
+    _save_allowed_users(ALLOWED_USERS)
+    return True
+
+
+def remove_allowed_user(uid) -> bool:
+    u = int(uid)
+    if u == int(OWNER_ID) or u not in ALLOWED_USERS:
+        return False
+    ALLOWED_USERS.remove(u)
+    _save_allowed_users(ALLOWED_USERS)
+    return True
+
+
+def _load_accounts_db() -> dict:
+    if os.path.exists(ACCOUNTS_DB_FILE):
+        try:
+            with open(ACCOUNTS_DB_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            print(f"Load iq_accounts err: {e}")
+    return {}
+
+
+def _save_accounts_db(db: dict):
+    try:
+        with open(ACCOUNTS_DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(db, f, indent=2)
+    except Exception as e:
+        print(f"Save iq_accounts err: {e}")
+
+
+def _close_iq_client_safely(client):
+    if not client:
+        return
+    try:
+        if getattr(client, "api", None) and getattr(client.api, "wss", None):
+            client.api.wss.close()
+    except Exception:
+        pass
+    try:
+        if getattr(client, "api", None) and hasattr(client.api, "close"):
+            client.api.close()
+    except Exception:
+        pass
+
+
+def get_active_email(cid: int):
+    entry = ACTIVE_CLIENTS.get(cid)
+    if entry and entry.get("email"):
+        return entry["email"]
+    ud = user_accounts.get(cid)
+    if not ud or not ud.get("active"):
+        return None
+    if ud["active"] in ud.get("accounts", {}):
+        return ud["active"]
+    return None
+
+
 def is_real_mode() -> bool:
     return str(OTC_MARTI.get("bal", "PRACTICE")).upper() == "REAL"
 
@@ -235,10 +347,6 @@ def get_lagos_now():
 
 def get_lagos_day():
     return get_lagos_now().strftime("%Y-%m-%d")
-
-
-def is_allowed(uid):
-    return uid == OWNER_ID
 
 
 def is_real_hours():
@@ -823,15 +931,6 @@ def _connect_iq_client(email: str, password: str, mode: str = "PRACTICE"):
     return False, None, str(reason or "Connection failed")
 
 
-def get_active_email(cid: int):
-    ud = user_accounts.get(cid)
-    if not ud or not ud.get("active"):
-        return None
-    if ud["active"] in ud.get("accounts", {}):
-        return ud["active"]
-    return None
-
-
 def get_active_client(cid: int = OWNER_ID):
     global iq, IQ_CONNECTED
     ud = user_accounts.get(cid)
@@ -853,6 +952,7 @@ def get_active_client(cid: int = OWNER_ID):
             if pwd:
                 ok, new_client, _ = _connect_iq_client(active_email, pwd, mode)
                 if ok and new_client:
+                    _close_iq_client_safely(client)
                     acc["api"] = new_client
                     iq = new_client
                     IQ_CONNECTED = True
@@ -875,14 +975,19 @@ def save_user_account(cid: int, email: str, password: str, client, mode: str = N
     global iq, IQ_CONNECTED
     sync_currency_config()
     chosen_mode = mode or OTC_MARTI["bal"]
+    email_norm = (email or "").strip().lower()
     if cid not in user_accounts:
-        user_accounts[cid] = {"active": email, "accounts": {}}
-    user_accounts[cid]["accounts"][email] = {
+        user_accounts[cid] = {"active": email_norm, "accounts": {}}
+    prev_acc = user_accounts[cid]["accounts"].get(email_norm)
+    if prev_acc and prev_acc.get("api") and prev_acc.get("api") is not client:
+        _close_iq_client_safely(prev_acc["api"])
+    user_accounts[cid]["accounts"][email_norm] = {
         "api": client,
         "mode": chosen_mode,
         "password": password,
     }
-    user_accounts[cid]["active"] = email
+    user_accounts[cid]["active"] = email_norm
+    ACTIVE_CLIENTS[cid] = {"client": client, "email": email_norm, "mode": chosen_mode}
     iq = client
     IQ_CONNECTED = True
     try:
@@ -893,6 +998,13 @@ def save_user_account(cid: int, email: str, password: str, client, mode: str = N
         STATS["balance"] = bal
     except Exception:
         pass
+
+    db = _load_accounts_db()
+    rec = db.get(str(cid), {"active_email": email_norm, "accounts": {}})
+    rec["active_email"] = email_norm
+    rec["accounts"][email_norm] = {"email": email_norm, "password": password, "mode": chosen_mode}
+    db[str(cid)] = rec
+    _save_accounts_db(db)
 
 
 def background_iq():
@@ -936,9 +1048,7 @@ def iq_reconnect():
                     logging.disable(logging.CRITICAL)
                     ok, client, _ = _connect_iq_client(active_email, pwd, mode)
                     if ok and client:
-                        acc["api"] = client
-                        iq = client
-                        IQ_CONNECTED = True
+                        save_user_account(OWNER_ID, active_email, pwd, client, mode)
                         bal = float(client.get_balance() or 0.0)
                         STATS["real_balance"] = bal
                         STATS["balance"] = bal
@@ -2347,12 +2457,13 @@ def qt_custom_amount_step(m):
             parse_mode="Markdown",
         )
         bot.register_next_step_handler(retry, qt_custom_amount_step)
-        return.  
+        return
     msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
     qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
 
+
 # =========================================================
-# OTC-ONLY MARATHON AUTO-TRADING MODULE (NO XAU • CHECKPOINT + MARTINGALE)
+# OTC-ONLY MARATHON AUTO-TRADING MODULE (STANDALONE STRATEGY LOOP)
 # =========================================================
 def _marathon_round_stake(amount: float) -> float:
     val = max(0.0, float(amount))
@@ -2480,8 +2591,21 @@ class OTCMarathonSession:
             ]
         return eligible
 
+    def _marathon_evaluate_pair(self, pair: str) -> dict:
+        # Uses the sniper strategy separately from Quick Trade's session state
+        sniper = analyze_sniper_v12(pair, sniper_mode=True)
+        if sniper and sniper.get("dir") in ("CALL", "PUT") and sniper.get("conf", 0.0) >= 65.0:
+            return {
+                "pair": pair,
+                "signal": sniper["dir"],
+                "rsi": round(float(sniper.get("rsi", 50.0)), 1),
+                "score": int(round(float(sniper.get("conf", 75.0)))),
+                "payout": int(round(float(sniper.get("payout", 0.85)) * 100)),
+            }
+        return qt_scan_otc_pair(pair, self.cfg["expiry_sec"])
+
     def _confirm_signal(self, pair: str):
-        snap = qt_scan_otc_pair(pair, self.cfg["expiry_sec"])
+        snap = self._marathon_evaluate_pair(pair)
         sig = (snap or {}).get("signal")
         if sig not in ("CALL", "PUT"):
             self.pending_confirmation.pop(pair, None)
@@ -2531,7 +2655,6 @@ class OTCMarathonSession:
             pass
 
     def run(self):
-        begin_trading_session()
         tp_target = self.start_balance * (1.0 + self.cfg["tp_pct"])
         sl_target = self.start_balance * (1.0 - self.cfg["sl_pct"])
         session_completed = False
@@ -2678,7 +2801,7 @@ class OTCMarathonSession:
                     break
 
                 if not traded_this_cycle and not self.stop_requested:
-                    self.last_note = "🔍 Confirming OTC momentum setups..."
+                    self.last_note = "🔍 Confirming OTC sniper setups..."
                     self._update_card(running=True)
                     time.sleep(4)
 
@@ -2687,13 +2810,6 @@ class OTCMarathonSession:
             self._update_card(running=False)
         finally:
             ACTIVE_MARATHONS.pop(self.chat_id, None)
-            if session_completed:
-                finish_trading_session_and_rest(POST_SESSION_REST_SEC)
-            else:
-                set_pullback_active(False)
-                with SESSION_LOCK:
-                    SESSION_STATE["active"] = False
-                    SESSION_STATE["rest_until"] = 0.0
 
 
 def render_marathon_preview(chat_id: int, message_id: int):
@@ -2842,7 +2958,7 @@ def handle_marathon_callback(call) -> bool:
 
 
 # =========================================================
-# MULTI-ACCOUNT LOGIN & SWITCHER COMMANDS
+# MULTI-ACCOUNT LOGIN, LOGOUT & SWITCHER COMMANDS
 # =========================================================
 @bot.message_handler(commands=["login", "addaccount"])
 def cmd_login(m):
@@ -2949,6 +3065,40 @@ def _login_password_step(m, email: str):
     threading.Thread(target=_connect_worker, daemon=True).start()
 
 
+@bot.message_handler(commands=["logout"])
+def cmd_logout(m):
+    global iq, IQ_CONNECTED
+    if not is_allowed(m.from_user.id):
+        return
+    cid = m.chat.id
+    if cid in ACTIVE_MARATHONS:
+        bot.send_message(cid, "⚠️ Stop active OTC Marathon before logging out.", parse_mode="Markdown")
+        return
+
+    with IQ_LOCK:
+        entry = ACTIVE_CLIENTS.pop(cid, None)
+        if entry and entry.get("client"):
+            _close_iq_client_safely(entry["client"])
+        ud = user_accounts.get(cid)
+        if ud and isinstance(ud.get("accounts"), dict):
+            for acc in ud["accounts"].values():
+                if acc.get("api"):
+                    _close_iq_client_safely(acc["api"])
+            ud["active"] = None
+        if is_owner(cid):
+            if iq:
+                _close_iq_client_safely(iq)
+            iq = None
+            IQ_CONNECTED = False
+
+    db = _load_accounts_db()
+    if str(cid) in db:
+        db[str(cid)]["active_email"] = ""
+        _save_accounts_db(db)
+
+    bot.send_message(cid, "🚪 Logged out of IQ Option. Use `/login` or `/start` to connect again.", parse_mode="Markdown")
+
+
 def render_accounts_menu(cid: int, mid: int = None):
     ud = user_accounts.get(cid)
     if not ud or not ud.get("accounts"):
@@ -3015,6 +3165,113 @@ def cmd_accounts(m):
 
 
 # =========================================================
+# USER ACCESS MANAGEMENT COMMANDS (/users, /adduser, /removeuser)
+# =========================================================
+def render_user_manager(chat_id: int, message_id: int = None):
+    if not is_owner(chat_id):
+        bot.send_message(chat_id, "⛔ Owner only.")
+        return
+
+    sorted_users = sorted(ALLOWED_USERS)
+    lines = []
+    kb = types.InlineKeyboardMarkup()
+
+    for uid in sorted_users:
+        if uid == int(OWNER_ID):
+            lines.append(f"• `{uid}` 👑 *(Owner)*")
+        else:
+            lines.append(f"• `{uid}` ✅ *(Authorized)*")
+            kb.add(types.InlineKeyboardButton(f"🗑 Remove {uid}", callback_data=f"usr_del:{uid}"))
+
+    kb.row(
+        types.InlineKeyboardButton("➕ Add User ID", callback_data="usr_add_prompt"),
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="usr_manage"),
+    )
+    kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+    text = (
+        "👥 **BOT USER ACCESS CONTROL**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"**Authorized Users (`{len(sorted_users)}`):**\n"
+        + "\n".join(lines)
+    )
+
+    if message_id:
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown", reply_markup=kb)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
+
+
+def _handle_add_user_input(message, panel_msg_id: int = None):
+    if not is_owner(message.from_user.id):
+        return
+    cid = message.chat.id
+    raw = (message.text or "").strip()
+
+    target_uid = None
+    if getattr(message, "forward_from", None):
+        target_uid = int(message.forward_from.id)
+    else:
+        try:
+            target_uid = int(raw)
+        except ValueError:
+            target_uid = None
+
+    if not target_uid or target_uid <= 0:
+        bot.send_message(cid, "⚠️ Send a valid numeric Telegram User ID or forward a message from that user.")
+        return
+
+    if add_allowed_user(target_uid):
+        bot.send_message(cid, f"✅ User `{target_uid}` has been **added**.", parse_mode="Markdown")
+    else:
+        bot.send_message(cid, f"ℹ️ User `{target_uid}` is already authorized.", parse_mode="Markdown")
+    render_user_manager(cid, panel_msg_id)
+
+
+@bot.message_handler(commands=["users"])
+def cmd_users(m):
+    if not is_owner(m.from_user.id):
+        return
+    render_user_manager(m.chat.id)
+
+
+@bot.message_handler(commands=["adduser"])
+def cmd_adduser(m):
+    if not is_owner(m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(m.chat.id, "Usage: `/adduser 123456789`", parse_mode="Markdown")
+        return
+    uid = int(parts[1])
+    if add_allowed_user(uid):
+        bot.send_message(m.chat.id, f"✅ Added user `{uid}`.", parse_mode="Markdown")
+    else:
+        bot.send_message(m.chat.id, f"ℹ️ User `{uid}` is already authorized.", parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["removeuser"])
+def cmd_removeuser(m):
+    if not is_owner(m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(m.chat.id, "Usage: `/removeuser 123456789`", parse_mode="Markdown")
+        return
+    uid = int(parts[1])
+    if uid == int(OWNER_ID):
+        bot.send_message(m.chat.id, "⛔ Cannot remove owner.")
+        return
+    if remove_allowed_user(uid):
+        bot.send_message(m.chat.id, f"🗑 Removed user `{uid}`.", parse_mode="Markdown")
+    else:
+        bot.send_message(m.chat.id, f"⚠️ User `{uid}` not found.", parse_mode="Markdown")
+
+
+# =========================================================
 # MAIN MENU & BOT COMMANDS
 # =========================================================
 def main_menu_keyboard():
@@ -3047,6 +3304,8 @@ def main_menu_keyboard():
         types.InlineKeyboardButton("👤 Accounts", callback_data="acc_menu"),
         types.InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
     )
+    if is_owner(OWNER_ID):
+        mk.add(types.InlineKeyboardButton("👥 Users", callback_data="usr_manage"))
     return mk
 
 
@@ -3182,6 +3441,32 @@ def on_callback(c):
     if handle_marathon_callback(c):
         return
 
+    if data in ("usr_manage", "usr_add_prompt") or data.startswith("usr_del:"):
+        if not is_owner(c.from_user.id):
+            bot.answer_callback_query(c.id, "⛔ Owner only", show_alert=True)
+            return
+        if data == "usr_manage":
+            bot.answer_callback_query(c.id)
+            render_user_manager(cid, c.message.message_id)
+            return
+        if data == "usr_add_prompt":
+            bot.answer_callback_query(c.id)
+            prompt = bot.send_message(
+                cid,
+                "➕ Send the **Telegram User ID** to add (e.g. `123456789`) or forward a message from that user:",
+                parse_mode="Markdown",
+            )
+            bot.register_next_step_handler(prompt, lambda m: _handle_add_user_input(m, c.message.message_id))
+            return
+        if data.startswith("usr_del:"):
+            uid = int(data.split(":", 1)[1])
+            if remove_allowed_user(uid):
+                bot.answer_callback_query(c.id, f"Removed {uid}")
+            else:
+                bot.answer_callback_query(c.id, "Cannot remove user", show_alert=True)
+            render_user_manager(cid, c.message.message_id)
+            return
+
     if data == "acc_menu":
         bot.answer_callback_query(c.id)
         render_accounts_menu(cid, c.message.message_id)
@@ -3200,6 +3485,11 @@ def on_callback(c):
             target_email = emails[idx]
             ud["active"] = target_email
             acc = ud["accounts"][target_email]
+            ACTIVE_CLIENTS[cid] = {
+                "client": acc.get("api"),
+                "email": target_email,
+                "mode": acc.get("mode", OTC_MARTI["bal"]),
+            }
             client = get_active_client(cid)
             if client:
                 try:
@@ -3224,15 +3514,24 @@ def on_callback(c):
         ud = user_accounts.get(cid)
         if ud and ud.get("active") in ud.get("accounts", {}):
             removed = ud["active"]
+            old_api = ud["accounts"][removed].get("api")
+            _close_iq_client_safely(old_api)
             del ud["accounts"][removed]
             rem = list(ud["accounts"].keys())
             ud["active"] = rem[0] if rem else None
             if rem and rem[0] in ud["accounts"]:
-                iq = ud["accounts"][rem[0]].get("api")
+                next_acc = ud["accounts"][rem[0]]
+                iq = next_acc.get("api")
                 IQ_CONNECTED = bool(iq)
+                ACTIVE_CLIENTS[cid] = {
+                    "client": iq,
+                    "email": rem[0],
+                    "mode": next_acc.get("mode", OTC_MARTI["bal"]),
+                }
             else:
                 iq = None
                 IQ_CONNECTED = False
+                ACTIVE_CLIENTS.pop(cid, None)
             bot.answer_callback_query(c.id, f"Removed {removed}")
         render_accounts_menu(cid, c.message.message_id)
         return
@@ -3642,4 +3941,4 @@ if __name__ == "__main__":
 
     threading.Thread(target=run_polling, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port) 
+    app.run(host="0.0.0.0", port=port)
