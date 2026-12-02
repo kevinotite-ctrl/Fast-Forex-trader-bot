@@ -915,6 +915,102 @@ def _configure_proxy(api_client):
     except Exception:
         pass
 
+USER_CLIENTS = {}          # chat_id (int) -> IQ_Option instance
+USER_CREDENTIALS = {}      # chat_id (int) -> {"email": str, "password": str}
+USER_ACCOUNT_MODES = {}    # chat_id (int) -> "REAL" or "PRACTICE"
+USER_CUSTOM_STAKES = {}    # chat_id (int) -> float (optional per-user stake override)
+_CLIENT_LOCK = threading.RLock()
+
+
+def register_user_client(chat_id: int, email: str, password: str, mode: str = "PRACTICE"):
+    """Connects and stores an isolated IQ Option client per Telegram user."""
+    cid = int(chat_id)
+    api = IQ_Option(email.strip(), password.strip())
+    ok, reason = api.connect()
+    if not ok:
+        return False, str(reason or "Login failed")
+
+    target_mode = "REAL" if str(mode).upper() == "REAL" else "PRACTICE"
+    api.change_balance(target_mode)
+
+    with _CLIENT_LOCK:
+        USER_CLIENTS[cid] = api
+        USER_CREDENTIALS[cid] = {"email": email.strip(), "password": password.strip()}
+        USER_ACCOUNT_MODES[cid] = target_mode
+
+    return True, "Connected"
+
+
+def get_active_client(chat_id: int = None):
+    """Returns the specific user's connected IQ Option client (auto-reconnects if dropped)."""
+    cid = int(chat_id) if chat_id is not None else int(OWNER_ID)
+    with _CLIENT_LOCK:
+        api = USER_CLIENTS.get(cid)
+        creds = USER_CREDENTIALS.get(cid)
+        mode = USER_ACCOUNT_MODES.get(cid, OTC_MARTI.get("bal", "PRACTICE"))
+
+    if api is None:
+        return None
+
+    try:
+        if not api.check_connect():
+            ok, _ = api.connect()
+            if not ok and creds:
+                api = IQ_Option(creds["email"], creds["password"])
+                ok, _ = api.connect()
+                if ok:
+                    with _CLIENT_LOCK:
+                        USER_CLIENTS[cid] = api
+            if ok:
+                api.change_balance(mode)
+    except Exception:
+        return None
+
+    return api
+
+
+def set_user_account_mode(chat_id: int, mode: str) -> bool:
+    cid = int(chat_id)
+    target_mode = "REAL" if str(mode).upper() == "REAL" else "PRACTICE"
+    api = get_active_client(cid)
+    if not api:
+        return False
+    try:
+        api.change_balance(target_mode)
+        with _CLIENT_LOCK:
+            USER_ACCOUNT_MODES[cid] = target_mode
+        return True
+    except Exception:
+        return False
+
+
+def get_user_balance(chat_id: int) -> float:
+    api = get_active_client(chat_id)
+    if not api:
+        return 0.0
+    try:
+        return float(api.get_balance() or 0.0)
+    except Exception:
+        return 0.0
+
+
+def get_user_currency(chat_id: int) -> str:
+    api = get_active_client(chat_id)
+    if not api:
+        return "USD"
+    try:
+        cur = api.get_currency()
+        return str(cur).upper() if cur else "USD"
+    except Exception:
+        return "USD"
+
+
+def format_user_money(chat_id: int, amount: float) -> str:
+    cur = get_user_currency(chat_id)
+    val = float(amount or 0.0)
+    if cur == "NGN":
+        return f"₦{val:,.0f}"
+    return f"${val:,.2f}"
 
 def _connect_iq_client(email: str, password: str, mode: str = "PRACTICE"):
     from iqoptionapi.stable_api import IQ_Option
