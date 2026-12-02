@@ -2961,22 +2961,24 @@ def _marathon_append_log(
     except Exception:
         pass
 
-
 class OTCMarathonSession:
     def __init__(self, chat_id: int, status_msg_id: int, config: dict):
-        self.chat_id = chat_id
-        self.status_msg_id = status_msg_id
+        self.chat_id = int(chat_id)
+        self.status_msg_id = int(status_msg_id)
         self.cfg = dict(config)
         self.stop_requested = False
         self._lock = threading.Lock()
+        self._last_edit_ts = 0.0
+        self._last_rendered_text = ""
 
-        sync_currency_config()
-        bal = float(get_real_balance(cid=chat_id) or 0.0)
+        bal = get_user_balance(self.chat_id)
         if bal <= 0:
             bal = max(self.cfg["base_stake"] * 10.0, 100.0)
 
         self.start_balance = bal
-        self.current_stake = _marathon_round_stake(min(self.cfg["base_stake"], self.cfg["max_stake_cap"]))
+        self.current_stake = _marathon_round_stake_for_user(
+            self.chat_id, min(self.cfg["base_stake"], self.cfg["max_stake_cap"])
+        )
         self.sprint_wins = 0
         self.martingale_step = 0
         self.consecutive_losses = 0
@@ -3027,27 +3029,37 @@ class OTCMarathonSession:
         self.pending_confirmation[pair] = sig
         return None, snap
 
-    def _update_card(self, running: bool = True):
-        sync_currency_config()
-        curr_bal = float(get_real_balance(cid=self.chat_id) or self.start_balance)
+  def _update_card(self, running: bool = True, force: bool = False):
+        """Edits the single live Marathon card in place without sending new messages."""
+        now = time.time()
+        if not force and (now - self._last_edit_ts) < 1.5:
+            return
+
+        mode = USER_ACCOUNT_MODES.get(self.chat_id, "PRACTICE")
+        cur = get_user_currency(self.chat_id)
+        curr_bal = get_user_balance(self.chat_id) or self.start_balance
         net_pl = curr_bal - self.start_balance
         sign = "+" if net_pl >= 0 else "-"
-        net_txt = f"{sign}{format_money(abs(net_pl))}"
+        net_txt = f"{sign}{format_user_money(self.chat_id, abs(net_pl))}"
         exp_txt = _marathon_format_expiry(self.cfg["expiry_sec"])
 
         text = (
             f"🏁 **OTC MARATHON {'LIVE' if running else 'FINISHED'}**\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"💼 **Account:** `{OTC_MARTI['bal']} ({OTC_MARTI['currency']})`\n"
-            f"💰 **Balance:** `{format_money(curr_bal)}` (`{net_txt}`)\n"
+            f"💼 **Account:** `{mode} ({cur})`\n"
+            f"💰 **Balance:** `{format_user_money(self.chat_id, curr_bal)}` (`{net_txt}`)\n"
             f"⚡ **Engine:** `Auto Quick-Trade (EMA 5/13 + RSI 7)`\n"
             f"⏱ **Target Expiry:** `{exp_txt}`\n"
-            f"🎯 **Next Stake:** `{format_money(self.current_stake)}` *(Cap: `{format_money(self.cfg['max_stake_cap'])}`)*\n"
+            f"🎯 **Next Stake:** `{format_user_money(self.chat_id, self.current_stake)}` "
+            f"*(Cap: `{format_user_money(self.chat_id, self.cfg['max_stake_cap'])}`)*\n"
             f"🔥 **Checkpoint:** `{self.sprint_wins}/{self.cfg['checkpoint_wins']}` wins\n"
             f"🛡 **Martingale:** `{self.martingale_step}/{self.cfg['max_martingale']}`\n"
             f"📊 **Record:** `{self.total_wins}W - {self.total_losses}L ({self.total_ties}T)`\n"
             f"📝 **Status:** {self.last_note}"
         )
+
+        if text == self._last_rendered_text and running:
+            return
 
         markup = None
         if running:
@@ -3062,8 +3074,11 @@ class OTCMarathonSession:
                 parse_mode="Markdown",
                 reply_markup=markup,
             )
-        except Exception:
-            pass
+            self._last_rendered_text = text
+            self._last_edit_ts = time.time()
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                self._last_rendered_text = text
 
     def run(self):
         session_completed = False
