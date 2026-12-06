@@ -2831,6 +2831,8 @@ def qt_custom_amount_step(m):
 # =========================================================
 # OTC-ONLY MARATHON AUTO-TRADING MODULE (STANDALONE QUICK-TRADE STRATEGY)
 # =========================================================
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 MARATHON_MARTINGALE_OPTIONS = (0, 1, 2, 3)
 MARATHON_COOLDOWN_SEC = 300  # 5-minute cooldown after 2 consecutive losses
 
@@ -2880,7 +2882,7 @@ def _marathon_default_stake(bal: float, base_pct: float, cid: int = None) -> flo
 
 
 def _marathon_default_target(bal: float, base_stake: float, cid: int = None) -> float:
-    """Default session profit target: ~12% of balance or 5x base stake."""
+    """Default session profit target: 12% of balance or 5x base stake."""
     raw = max(float(bal) * 0.12, float(base_stake) * 5.0)
     return _marathon_round_stake(raw, cid=cid)
 
@@ -2957,7 +2959,7 @@ def _marathon_rsi_list(closes: list, period: int = 7) -> float:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def _marathon_bollinger(closes: list, period: int = 20, std_mult: float = 2.2):
+def _marathon_bollinger(closes: list, period: int = 20, std_mult: float = 2.0):
     window = [float(x) for x in closes[-period:]]
     mean_val = sum(window) / len(window)
     variance = sum((x - mean_val) ** 2 for x in window) / len(window)
@@ -2991,27 +2993,27 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
 
 def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
     """
-    Upgraded OTC Exhaustion + Rejection Wick strategy (RSI 7 + Bollinger 20/2.2 + Wick Rejection).
+    Fast OTC Exhaustion + Wick Rejection scanner (RSI 7 + BB 20/2.0 + Wick Rejection).
     Isolated from Quick Trade functions and SESSION_STATE.
     """
     client = get_active_client(chat_id)
     if not client:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": 0.0}
 
     payout = float(get_payout(pair) or 0.0)
     if payout < float(min_payout):
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
 
     candle_sec = 30 if int(expiry_sec) <= 30 else 60
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            candles = client.get_candles(pair, candle_sec, 30, time.time())
+            candles = client.get_candles(pair, candle_sec, 25, time.time())
     except Exception:
         candles = None
 
-    if not candles or len(candles) < 22:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
+    if not candles or len(candles) < 21:
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
 
     ordered = sorted(candles, key=lambda x: x["from"])
     closes = [float(c["close"]) for c in ordered]
@@ -3023,64 +3025,59 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     candle_range = max(last_h - last_l, 1e-9)
     body = abs(last_c - last_o)
 
-    # Filter flat / dead candles
-    if (body / candle_range) < 0.15:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
+    if (body / candle_range) < 0.12:
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
 
     rsi7 = _marathon_rsi_list(closes, period=7)
-    upper_bb, _, lower_bb = _marathon_bollinger(closes, period=20, std_mult=2.2)
+    upper_bb, _, lower_bb = _marathon_bollinger(closes, period=20, std_mult=2.0)
 
-    lower_wick = min(last_o, last_c) - last_l
-    upper_wick = last_h - max(last_o, last_c)
-    lower_wick_ratio = lower_wick / candle_range
-    upper_wick_ratio = upper_wick / candle_range
+    lower_wick_ratio = (min(last_o, last_c) - last_l) / candle_range
+    upper_wick_ratio = (last_h - max(last_o, last_c)) / candle_range
 
     call_score = 0
     put_score = 0
 
-    # CALL exhaustion setup: oversold RSI + lower BB pierce + lower rejection wick
-    if rsi7 <= 24.0:
+    if rsi7 <= 25.0:
         call_score += 35
-    elif rsi7 <= 30.0:
-        call_score += 20
+    elif rsi7 <= 32.0:
+        call_score += 22
 
     if last_c <= lower_bb:
-        call_score += 35
+        call_score += 30
     elif last_l <= lower_bb:
-        call_score += 15
+        call_score += 18
 
-    if lower_wick_ratio >= 0.25:
+    if lower_wick_ratio >= 0.22:
         call_score += 25
-    elif lower_wick_ratio >= 0.15:
-        call_score += 10
+    elif lower_wick_ratio >= 0.12:
+        call_score += 12
 
     if last_c < closes[-2]:
         call_score += 10
 
-    # PUT exhaustion setup: overbought RSI + upper BB pierce + upper rejection wick
-    if rsi7 >= 76.0:
+    if rsi7 >= 75.0:
         put_score += 35
-    elif rsi7 >= 70.0:
-        put_score += 20
+    elif rsi7 >= 68.0:
+        put_score += 22
 
     if last_c >= upper_bb:
-        put_score += 35
+        put_score += 30
     elif last_h >= upper_bb:
-        put_score += 15
+        put_score += 18
 
-    if upper_wick_ratio >= 0.25:
+    if upper_wick_ratio >= 0.22:
         put_score += 25
-    elif upper_wick_ratio >= 0.15:
-        put_score += 10
+    elif upper_wick_ratio >= 0.12:
+        put_score += 12
 
     if last_c > closes[-2]:
         put_score += 10
 
     signal = None
     score = max(call_score, put_score)
-    if call_score >= 70 and call_score > put_score + 15:
+    if call_score >= 60 and call_score > put_score + 12:
         signal = "CALL"
-    elif put_score >= 70 and put_score > call_score + 15:
+    elif put_score >= 60 and put_score > call_score + 12:
         signal = "PUT"
 
     return {
@@ -3088,7 +3085,34 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
         "signal": signal,
         "score": score,
         "rsi": round(rsi7, 1),
+        "payout": payout,
     }
+
+
+def _marathon_scan_all_candidates(chat_id: int, candidates: list, expiry_sec: int, min_payout: float) -> list:
+    """Scans eligible OTC pairs concurrently and returns valid signals sorted by highest score."""
+    if not candidates:
+        return []
+
+    hits = []
+    workers = min(6, len(candidates))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_marathon_scan_otc_pair, chat_id, pair, expiry_sec, min_payout): (pair, payout)
+            for pair, payout in candidates
+        }
+        for fut in as_completed(futures):
+            pair, payout = futures[fut]
+            try:
+                res = fut.result()
+                if res and res.get("signal") in ("CALL", "PUT"):
+                    res["payout"] = payout
+                    hits.append(res)
+            except Exception:
+                continue
+
+    hits.sort(key=lambda x: x["score"], reverse=True)
+    return hits
 
 
 def _marathon_execute_trade(chat_id: int, pair: str, direction: str, stake: float, expiry_sec: int):
@@ -3209,8 +3233,12 @@ class OTCMarathonSession:
             bal = max(self.cfg["base_stake"] * 10.0, 100.0)
 
         self.start_balance = bal
-        self.target_profit = float(self.cfg.get("target_profit") or _marathon_default_target(bal, self.cfg["base_stake"], cid=self.chat_id))
-        self.current_stake = _marathon_round_stake(min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id)
+        self.target_profit = float(
+            self.cfg.get("target_profit") or _marathon_default_target(bal, self.cfg["base_stake"], cid=self.chat_id)
+        )
+        self.current_stake = _marathon_round_stake(
+            min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
+        )
         self.sprint_wins = 0
         self.martingale_step = 0
         self.consecutive_losses = 0
@@ -3218,7 +3246,6 @@ class OTCMarathonSession:
         self.total_losses = 0
         self.total_ties = 0
         self.pair_last_traded = {}
-        self.pending_confirmation = {}
         self.last_note = f"OTC Exhaustion Marathon active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
         _marathon_ensure_log()
 
@@ -3246,30 +3273,10 @@ class OTCMarathonSession:
             ]
         return eligible
 
-    def _confirm_signal(self, pair: str):
-        snap = _marathon_scan_otc_pair(
-            self.chat_id,
-            pair,
-            self.cfg["expiry_sec"],
-            min_payout=self.cfg.get("min_payout", 0.80),
-        )
-        sig = (snap or {}).get("signal")
-        if sig not in ("CALL", "PUT"):
-            self.pending_confirmation.pop(pair, None)
-            return None, snap
-
-        prev = self.pending_confirmation.get(pair)
-        if prev == sig:
-            self.pending_confirmation.pop(pair, None)
-            return sig, snap
-
-        self.pending_confirmation[pair] = sig
-        return None, snap
-
     def _update_card(self, running: bool = True, force: bool = False):
         """Edits the single live Marathon card in place using a clean progress-bar layout."""
         now = time.time()
-        if not force and (now - self._last_edit_ts) < 1.5:
+        if not force and (now - self._last_edit_ts) < 1.0:
             return
 
         mode = get_user_mode(self.chat_id)
@@ -3332,14 +3339,14 @@ class OTCMarathonSession:
                 if not get_active_client(self.chat_id):
                     self.last_note = "🔌 Waiting for IQ Option connection..."
                     self._update_card(running=True)
-                    time.sleep(6)
+                    time.sleep(4)
                     continue
 
                 curr_bal = float(get_real_balance(cid=self.chat_id) or self.start_balance)
                 net_pl = curr_bal - self.start_balance
 
                 if self.target_profit > 0 and net_pl >= self.target_profit:
-                    self.last_note = f"🎯 Target reached! Net P&L `+{format_user_money(self.chat_id, net_pl)}`."
+                    self.last_note = f"🎯 Target reached (`+{format_user_money(self.chat_id, net_pl)}`)! Session complete."
                     session_completed = True
                     break
 
@@ -3367,129 +3374,130 @@ class OTCMarathonSession:
                 if not candidates:
                     self.last_note = "⏳ Waiting for OTC pairs (>=80% payout / off cooldown)..."
                     self._update_card(running=True)
-                    time.sleep(8)
+                    time.sleep(2)
                     continue
 
-                traded_this_cycle = False
-                for pair, payout_rate in candidates:
-                    if self.stop_requested:
+                hits = _marathon_scan_all_candidates(
+                    self.chat_id,
+                    candidates,
+                    exp_sec,
+                    self.cfg.get("min_payout", 0.80),
+                )
+
+                if not hits:
+                    self.last_note = f"⚡ Fast-scanning {len(candidates)} OTC pairs..."
+                    self._update_card(running=True)
+                    time.sleep(0.5)
+                    continue
+
+                best = hits[0]
+                pair = best["pair"]
+                confirmed_dir = best["signal"]
+                payout_rate = float(best.get("payout") or 0.85)
+
+                with self._lock:
+                    stake = _marathon_round_stake(
+                        min(self.current_stake, self.cfg["max_stake_cap"], max(0.0, curr_bal * 0.5)),
+                        cid=self.chat_id,
+                    )
+                    if stake <= 0:
+                        self.last_note = "⚠️ Stake unavailable for current balance."
+                        self.stop_requested = True
                         break
 
-                    confirmed_dir, snap = self._confirm_signal(pair)
-                    if not confirmed_dir:
+                    self.last_note = (
+                        f"⚡ {pair} | {confirmed_dir} | {exp_txt} | "
+                        f"{format_user_money(self.chat_id, stake)} ({int(payout_rate * 100)}%) • Score {best['score']}"
+                    )
+                    self._update_card(running=True, force=True)
+
+                    ok, order_id, is_digital, msg = _marathon_execute_trade(
+                        self.chat_id, pair, confirmed_dir, stake, exp_sec
+                    )
+                    if not ok or not order_id:
+                        self.pair_last_traded[pair] = time.time() - (self.cfg["asset_cooldown_sec"] - 15)
+                        self.last_note = f"⚠️ Rejected on {pair}: {msg}"
                         continue
 
-                    with self._lock:
-                        stake = _marathon_round_stake(
-                            min(self.current_stake, self.cfg["max_stake_cap"], max(0.0, curr_bal * 0.5)),
-                            cid=self.chat_id,
-                        )
-                        if stake <= 0:
-                            self.last_note = "⚠️ Stake unavailable for current balance."
-                            self.stop_requested = True
-                            break
+                    if self.chat_id == int(OWNER_ID):
+                        STATS["daily_trades"] += 1
 
-                        self.last_note = (
-                            f"⚡ {pair} | {confirmed_dir} | {exp_txt} | "
-                            f"{format_user_money(self.chat_id, stake)} ({int(payout_rate * 100)}%)"
-                        )
-                        self._update_card(running=True, force=True)
-
-                        ok, order_id, is_digital, msg = _marathon_execute_trade(
-                            self.chat_id, pair, confirmed_dir, stake, exp_sec
-                        )
-                        if not ok or not order_id:
-                            self.last_note = f"⚠️ Rejected on {pair}: {msg}"
-                            continue
-
-                        if self.chat_id == int(OWNER_ID):
-                            STATS["daily_trades"] += 1
-
-                        self.pair_last_traded[pair] = time.time()
-                        traded_this_cycle = True
-                        self.last_note = f"⏳ Open {exp_txt} trade on {pair} ({confirmed_dir})..."
-                        self._update_card(running=True, force=True)
-
-                        status, pnl = _marathon_wait_result(
-                            self.chat_id,
-                            order_id,
-                            exp_sec,
-                            stake,
-                            payout_rate,
-                            is_digital,
-                            max_wait_sec=max(240, exp_sec + 180),
-                        )
-                        new_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
-                        rsi_val = float((snap or {}).get("rsi", 50.0))
-
-                        if status == "WIN" and pnl > 0:
-                            record_brain(pair, True, float((snap or {}).get("score", 75)), rsi_val, 25.0)
-                            if self.chat_id == int(OWNER_ID):
-                                STATS["wins"] += 1
-                            self.total_wins += 1
-                            self.consecutive_losses = 0
-                            self.martingale_step = 0
-                            self.sprint_wins += 1
-
-                            if self.sprint_wins >= self.cfg["checkpoint_wins"]:
-                                self.sprint_wins = 0
-                                self.current_stake = _marathon_round_stake(
-                                    min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-                                )
-                                note = f"🏆 Checkpoint banked (+{format_user_money(self.chat_id, pnl)})! Stake reset."
-                            else:
-                                comp = stake + (float(pnl) * self.cfg["reinvest_ratio"])
-                                self.current_stake = _marathon_round_stake(
-                                    min(comp, self.cfg["max_stake_cap"]), cid=self.chat_id
-                                )
-                                note = f"✅ WIN +{format_user_money(self.chat_id, pnl)} on {pair}! Compounding..."
-
-                        elif status == "WIN" and pnl == 0:
-                            self.total_ties += 1
-                            note = f"⚖️ TIE on {pair}. Holding {format_user_money(self.chat_id, self.current_stake)}."
-
-                        else:
-                            record_brain(pair, False, float((snap or {}).get("score", 75)), rsi_val, 25.0)
-                            if self.chat_id == int(OWNER_ID):
-                                STATS["loss"] += 1
-                            self.total_losses += 1
-                            self.consecutive_losses += 1
-                            self.sprint_wins = 0
-
-                            if self.martingale_step < self.cfg["max_martingale"]:
-                                self.martingale_step += 1
-                                nxt = self.current_stake * self.cfg["martingale_mult"]
-                                self.current_stake = _marathon_round_stake(
-                                    min(nxt, self.cfg["max_stake_cap"]), cid=self.chat_id
-                                )
-                                note = f"❌ LOSS on {pair}. Martingale {self.martingale_step}/{self.cfg['max_martingale']}."
-                            else:
-                                self.martingale_step = 0
-                                self.current_stake = _marathon_round_stake(
-                                    min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-                                )
-                                note = f"❌ Max martingale hit on {pair}. Resetting stake."
-
-                        self.last_note = note
-                        _marathon_append_log(
-                            self.chat_id, pair, confirmed_dir, exp_sec,
-                            stake, pnl, new_bal, note
-                        )
-
-                        # Stop immediately if target profit was achieved on this trade
-                        if self.target_profit > 0 and (new_bal - self.start_balance) >= self.target_profit:
-                            self.last_note = f"🎯 Target hit (`+{format_user_money(self.chat_id, new_bal - self.start_balance)}`)! Session complete."
-                            session_completed = True
-                            self.stop_requested = True
-
+                    self.pair_last_traded[pair] = time.time()
+                    self.last_note = f"⏳ Open {exp_txt} trade on {pair} ({confirmed_dir})..."
                     self._update_card(running=True, force=True)
-                    time.sleep(2)
-                    break
 
-                if not traded_this_cycle and not self.stop_requested:
-                    self.last_note = "🔍 Scanning OTC pairs (RSI 7 + BB 20/2.2 + Rejection Wick)..."
-                    self._update_card(running=True)
-                    time.sleep(4)
+                    status, pnl = _marathon_wait_result(
+                        self.chat_id,
+                        order_id,
+                        exp_sec,
+                        stake,
+                        payout_rate,
+                        is_digital,
+                        max_wait_sec=max(240, exp_sec + 180),
+                    )
+                    new_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
+                    rsi_val = float(best.get("rsi", 50.0))
+
+                    if status == "WIN" and pnl > 0:
+                        record_brain(pair, True, float(best.get("score", 75)), rsi_val, 25.0)
+                        if self.chat_id == int(OWNER_ID):
+                            STATS["wins"] += 1
+                        self.total_wins += 1
+                        self.consecutive_losses = 0
+                        self.martingale_step = 0
+                        self.sprint_wins += 1
+
+                        if self.sprint_wins >= self.cfg["checkpoint_wins"]:
+                            self.sprint_wins = 0
+                            self.current_stake = _marathon_round_stake(
+                                min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
+                            )
+                            note = f"🏆 Checkpoint banked (+{format_user_money(self.chat_id, pnl)})! Stake reset."
+                        else:
+                            comp = stake + (float(pnl) * self.cfg["reinvest_ratio"])
+                            self.current_stake = _marathon_round_stake(
+                                min(comp, self.cfg["max_stake_cap"]), cid=self.chat_id
+                            )
+                            note = f"✅ WIN +{format_user_money(self.chat_id, pnl)} on {pair}! Compounding..."
+
+                    elif status == "WIN" and pnl == 0:
+                        self.total_ties += 1
+                        note = f"⚖️ TIE on {pair}. Holding {format_user_money(self.chat_id, self.current_stake)}."
+
+                    else:
+                        record_brain(pair, False, float(best.get("score", 75)), rsi_val, 25.0)
+                        if self.chat_id == int(OWNER_ID):
+                            STATS["loss"] += 1
+                        self.total_losses += 1
+                        self.consecutive_losses += 1
+                        self.sprint_wins = 0
+
+                        if self.martingale_step < self.cfg["max_martingale"]:
+                            self.martingale_step += 1
+                            nxt = self.current_stake * self.cfg["martingale_mult"]
+                            self.current_stake = _marathon_round_stake(
+                                min(nxt, self.cfg["max_stake_cap"]), cid=self.chat_id
+                            )
+                            note = f"❌ LOSS on {pair}. Martingale {self.martingale_step}/{self.cfg['max_martingale']}."
+                        else:
+                            self.martingale_step = 0
+                            self.current_stake = _marathon_round_stake(
+                                min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
+                            )
+                            note = f"❌ Max martingale hit on {pair}. Resetting stake."
+
+                    self.last_note = note
+                    _marathon_append_log(
+                        self.chat_id, pair, confirmed_dir, exp_sec,
+                        stake, pnl, new_bal, note
+                    )
+
+                    if self.target_profit > 0 and (new_bal - self.start_balance) >= self.target_profit:
+                        self.last_note = f"🎯 Target hit (`+{format_user_money(self.chat_id, new_bal - self.start_balance)}`)! Session complete."
+                        session_completed = True
+                        self.stop_requested = True
+
+                self._update_card(running=True, force=True)
 
             if self.stop_requested and not session_completed:
                 self.last_note = "🛑 Stopped cleanly by user."
@@ -3518,7 +3526,9 @@ def render_marathon_preview(chat_id: int, message_id: int):
     exp_sec = int(cfg.get("expiry_sec", 60))
     exp_txt = _marathon_format_expiry(exp_sec)
     mg_steps = int(cfg.get("max_martingale", 2))
-    target_val = float(cfg.get("target_profit") or _marathon_default_target(effective_bal, cfg["base_stake"], cid=target_cid))
+    target_val = float(
+        cfg.get("target_profit") or _marathon_default_target(effective_bal, cfg["base_stake"], cid=target_cid)
+    )
     mode = get_user_mode(target_cid)
     cur = get_user_currency(target_cid)
 
@@ -3527,7 +3537,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "⚡ **Strategy:** `OTC Exhaustion (RSI 7 + BB 20/2.2 + Wick)`\n"
+        "⚡ **Strategy:** `OTC Exhaustion (RSI 7 + BB 20/2.0 + Wick)`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
         f"⏱ **Target Expiration:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
@@ -3535,7 +3545,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         f"🎯 **Profit Target:** `{format_user_money(target_cid, target_val)}` *(Auto-Stop)*\n"
         f"🛡 **Martingale:** `{mg_steps} Steps ({cfg['martingale_mult']}x)` • `5m` Loss Cooldown\n"
         "🌐 **Market Pool:** `OTC Pairs Only (No XAU, >=80% Payout)`\n"
-        "✔️ **Signal Rule:** `2-Tick Confirmation + 120s Pair Cooldown`\n"
+        "✔️ **Signal Rule:** `Parallel Fast Scan + 120s Pair Cooldown`\n"
         "🔥 **Compounding:** `3-Win Checkpoint (75% Reinvest)`"
     )
 
