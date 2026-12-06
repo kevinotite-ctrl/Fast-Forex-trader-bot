@@ -2918,13 +2918,16 @@ def build_marathon_config(
     if mg_steps not in MARATHON_MARTINGALE_OPTIONS:
         mg_steps = max(0, min(3, mg_steps))
 
+    mult = float(preset.get("martingale_mult") or 2.0)
+    full_mg_stake = base_stake * (mult ** mg_steps)
+
     if target_profit is not None and float(target_profit) > 0:
         goal = _marathon_round_stake(target_profit, cid=cid)
     else:
         goal = _marathon_default_target(bal, base_stake, cid=cid)
 
-    floor_bal = max(float(bal), base_stake * 5.0)
-    max_cap = _marathon_round_stake(max(base_stake * 3.0, floor_bal * 0.15), cid=cid)
+    floor_bal = max(float(bal), full_mg_stake * 2.0)
+    max_cap = _marathon_round_stake(max(full_mg_stake, floor_bal * 0.25), cid=cid)
 
     return {
         "preset_key": preset_key,
@@ -2935,7 +2938,7 @@ def build_marathon_config(
         "checkpoint_wins": 3,
         "reinvest_ratio": 0.75,
         "max_martingale": mg_steps,
-        "martingale_mult": preset["martingale_mult"],
+        "martingale_mult": mult,
         "target_profit": goal,
         "expiry_sec": int(expiry_sec or 60),
         "asset_cooldown_sec": 45,
@@ -3423,12 +3426,13 @@ class OTCMarathonSession:
                 arrow = "🟢 CALL" if confirmed_dir == "CALL" else "🔴 PUT"
 
                 with self._lock:
+                    live_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
                     stake = _marathon_round_stake(
-                        min(self.current_stake, self.cfg["max_stake_cap"], max(0.0, curr_bal * 0.5)),
+                        min(self.current_stake, self.cfg["max_stake_cap"], max(0.0, live_bal * 0.8)),
                         cid=self.chat_id,
                     )
-                    if stake <= 0:
-                        self.last_note = "⚠️ Stake unavailable for current balance."
+                    if stake <= 0 or live_bal < stake:
+                        self.last_note = "⚠️ Insufficient balance for next martingale stake."
                         self.stop_requested = True
                         break
 
@@ -3465,7 +3469,7 @@ class OTCMarathonSession:
                         is_digital,
                         max_wait_sec=max(240, exp_sec + 180),
                     )
-                    new_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
+                    new_bal = float(get_real_balance(cid=self.chat_id) or live_bal)
                     rsi_val = float(best.get("rsi", 50.0))
 
                     if status == "WIN" and pnl > 0:
@@ -3504,17 +3508,24 @@ class OTCMarathonSession:
 
                         if self.martingale_step < self.cfg["max_martingale"]:
                             self.martingale_step += 1
-                            nxt = self.current_stake * self.cfg["martingale_mult"]
+                            mult = float(self.cfg.get("martingale_mult") or 2.0)
+                            scaled_stake = self.current_stake * mult
                             self.current_stake = _marathon_round_stake(
-                                min(nxt, self.cfg["max_stake_cap"]), cid=self.chat_id
+                                min(scaled_stake, self.cfg["max_stake_cap"]), cid=self.chat_id
                             )
-                            note = f"💥 Missed {pair} — stepping up MG {self.martingale_step}/{self.cfg['max_martingale']}!"
+                            note = (
+                                f"💥 LOSS on {pair} • MG {self.martingale_step}/{self.cfg['max_martingale']} "
+                                f"-> Next: {format_user_money(self.chat_id, self.current_stake)}"
+                            )
                         else:
                             self.martingale_step = 0
                             self.current_stake = _marathon_round_stake(
                                 min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
                             )
-                            note = f"🔄 Max MG reached on {pair} — snapping back to base stake!"
+                            note = (
+                                f"🔄 MG {self.cfg['max_martingale']} limit hit on {pair} — "
+                                f"back to base {format_user_money(self.chat_id, self.current_stake)}"
+                            )
 
                     self.last_note = note
                     _marathon_append_log(
