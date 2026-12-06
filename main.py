@@ -2829,7 +2829,7 @@ def qt_custom_amount_step(m):
 
 
 # =========================================================
-# OTC-ONLY MARATHON AUTO-TRADING MODULE (TURBO MOMENTUM ENGINE)
+# OTC-ONLY MARATHON AUTO-TRADING MODULE (EXPIRY-AWARE TURBO ENGINE)
 # =========================================================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2938,7 +2938,7 @@ def build_marathon_config(
         "martingale_mult": preset["martingale_mult"],
         "target_profit": goal,
         "expiry_sec": int(expiry_sec or 60),
-        "asset_cooldown_sec": 45,  # Swift 45s pair rotation so hot OTC pairs stay active
+        "asset_cooldown_sec": 45,
     }
 
 
@@ -2993,9 +2993,9 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
 
 def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
     """
-    Swift Dual-Mode OTC Engine:
-    1) Turbo Trend-Momentum Rider (EMA 5/13 + 2-bar velocity + RSI 7 thrust)
-    2) Extreme Snapback Catcher (RSI 7 <= 22 or >= 78 with rejection wick)
+    Expiry-aware OTC strategy:
+    - <= 60s (1m): Fast EMA 5/13 + 2-bar velocity + capped RSI thrust
+    - > 60s (2m+): Steadier EMA 8/21 + 3-bar momentum + prior-candle confirmation
     """
     client = get_active_client(chat_id)
     if not client:
@@ -3005,15 +3005,18 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     if payout < float(min_payout):
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
 
-    candle_sec = 30 if int(expiry_sec) <= 30 else 60
+    exp_sec = int(expiry_sec or 60)
+    candle_sec = 30 if exp_sec <= 30 else 60
+    is_two_min_plus = exp_sec > 60
+
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            candles = client.get_candles(pair, candle_sec, 20, time.time())
+            candles = client.get_candles(pair, candle_sec, 28, time.time())
     except Exception:
         candles = None
 
-    if not candles or len(candles) < 16:
+    if not candles or len(candles) < 23:
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
 
     ordered = sorted(candles, key=lambda x: x["from"])
@@ -3025,49 +3028,63 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     last_o, last_c, last_h, last_l = opens[-1], closes[-1], highs[-1], lows[-1]
     prev_o, prev_c = opens[-2], closes[-2]
     candle_range = max(last_h - last_l, 1e-9)
-    body = abs(last_c - last_o)
-    body_ratio = body / candle_range
+    body_ratio = abs(last_c - last_o) / candle_range
 
-    ema5 = _marathon_ema_series(closes, 5)
-    ema13 = _marathon_ema_series(closes, 13)
     rsi7 = _marathon_rsi_list(closes, period=7)
 
-    # Fast 2-candle velocity
-    ref_price = closes[-3] if closes[-3] != 0 else closes[-1]
-    vel_pct = ((last_c - ref_price) / ref_price) * 100.0 if ref_price else 0.0
+    if is_two_min_plus:
+        fast_ema = _marathon_ema_series(closes, 8)
+        slow_ema = _marathon_ema_series(closes, 21)
+        ref_price = closes[-4] if closes[-4] != 0 else closes[-1]
+        vel_pct = ((last_c - ref_price) / ref_price) * 100.0 if ref_price else 0.0
+        min_vel = 0.005
+        call_rsi_ok = 46.0 <= rsi7 <= 70.0
+        put_rsi_ok = 30.0 <= rsi7 <= 54.0
+        prev_ok_call = prev_c >= prev_o or prev_c >= slow_ema[-2]
+        prev_ok_put = prev_c <= prev_o or prev_c <= slow_ema[-2]
+        mode_label = "2M TREND"
+    else:
+        fast_ema = _marathon_ema_series(closes, 5)
+        slow_ema = _marathon_ema_series(closes, 13)
+        ref_price = closes[-3] if closes[-3] != 0 else closes[-1]
+        vel_pct = ((last_c - ref_price) / ref_price) * 100.0 if ref_price else 0.0
+        min_vel = 0.004
+        call_rsi_ok = 48.0 <= rsi7 <= 72.0
+        put_rsi_ok = 28.0 <= rsi7 <= 52.0
+        prev_ok_call = True
+        prev_ok_put = True
+        mode_label = "1M SURGE"
 
     signal = None
     score = 0
     tag = ""
 
-    # --- MODE A: SWIFT MOMENTUM SURGE (Ride active OTC waves) ---
     if (
         last_c > last_o
-        and ema5[-1] > ema13[-1]
-        and vel_pct > 0.003
-        and 48.0 <= rsi7 <= 76.0
-        and body_ratio >= 0.30
+        and fast_ema[-1] > slow_ema[-1]
+        and vel_pct > min_vel
+        and call_rsi_ok
+        and prev_ok_call
+        and body_ratio >= 0.32
     ):
         signal = "CALL"
-        cross_boost = 12 if ema5[-2] <= ema13[-2] else 0
-        streak_boost = 8 if prev_c > prev_o else 0
-        score = int(min(99, round(66 + (body_ratio * 20) + min(12.0, vel_pct * 500.0) + cross_boost + streak_boost)))
-        tag = "MOMENTUM SURGE"
+        cross_boost = 10 if fast_ema[-2] <= slow_ema[-2] else 0
+        score = int(min(99, round(66 + (body_ratio * 20) + min(12.0, vel_pct * 450.0) + cross_boost)))
+        tag = f"{mode_label} CALL"
 
     elif (
         last_c < last_o
-        and ema5[-1] < ema13[-1]
-        and vel_pct < -0.003
-        and 24.0 <= rsi7 <= 52.0
-        and body_ratio >= 0.30
+        and fast_ema[-1] < slow_ema[-1]
+        and vel_pct < -min_vel
+        and put_rsi_ok
+        and prev_ok_put
+        and body_ratio >= 0.32
     ):
         signal = "PUT"
-        cross_boost = 12 if ema5[-2] >= ema13[-2] else 0
-        streak_boost = 8 if prev_c < prev_o else 0
-        score = int(min(99, round(66 + (body_ratio * 20) + min(12.0, abs(vel_pct) * 500.0) + cross_boost + streak_boost)))
-        tag = "MOMENTUM DROP"
+        cross_boost = 10 if fast_ema[-2] >= slow_ema[-2] else 0
+        score = int(min(99, round(66 + (body_ratio * 20) + min(12.0, abs(vel_pct) * 450.0) + cross_boost)))
+        tag = f"{mode_label} PUT"
 
-    # --- MODE B: EXTREME OTC SNAPBACK (Catch sharp oversold/overbought reversals) ---
     if signal is None:
         lower_wick_ratio = (min(last_o, last_c) - last_l) / candle_range
         upper_wick_ratio = (last_h - max(last_o, last_c)) / candle_range
@@ -3075,11 +3092,11 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
         if rsi7 <= 22.0 and lower_wick_ratio >= 0.22:
             signal = "CALL"
             score = int(min(98, round(72 + (22.0 - rsi7) * 1.8)))
-            tag = "SNAPBACK REVERSAL"
+            tag = "SNAPBACK CALL"
         elif rsi7 >= 78.0 and upper_wick_ratio >= 0.22:
             signal = "PUT"
             score = int(min(98, round(72 + (rsi7 - 78.0) * 1.8)))
-            tag = "SNAPBACK REVERSAL"
+            tag = "SNAPBACK PUT"
 
     return {
         "pair": pair,
@@ -3249,7 +3266,7 @@ class OTCMarathonSession:
         self.total_ties = 0
         self.scan_sweeps = 0
         self.pair_last_traded = {}
-        self.last_note = f"🚀 Turbo OTC Engine locked & loaded ({_marathon_format_expiry(self.cfg['expiry_sec'])})!"
+        self.last_note = f"🚀 Expiry-aware OTC Engine locked & loaded ({_marathon_format_expiry(self.cfg['expiry_sec'])})!"
         _marathon_ensure_log()
 
     def _otc_candidates(self):
@@ -3277,7 +3294,7 @@ class OTCMarathonSession:
         return eligible
 
     def _update_card(self, running: bool = True, force: bool = False):
-        """Edits the live Marathon card with high-energy real-time telemetry."""
+        """Edits the live Marathon card with real-time progress bar and session stats."""
         now = time.time()
         if not force and (now - self._last_edit_ts) < 0.8:
             return
@@ -3550,7 +3567,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "🚀 **Engine:** `Turbo Momentum Rider + Snapback (EMA 5/13 + RSI 7)`\n"
+        "🚀 **Engine:** `Expiry-Aware 1m/2m Momentum + Snapback`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
         f"⏱ **Expiry:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
