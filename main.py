@@ -2942,6 +2942,17 @@ def build_marathon_config(
     }
 
 
+def _marathon_ema_series(values: list, period: int) -> list:
+    """Returns full EMA series aligned with input values."""
+    if not values:
+        return []
+    k = 2.0 / (period + 1)
+    series = [float(values[0])]
+    for price in values[1:]:
+        series.append((float(price) * k) + (series[-1] * (1.0 - k)))
+    return series
+
+
 def _marathon_rsi_list(closes: list, period: int = 7) -> float:
     if len(closes) < period + 1:
         return 50.0
@@ -2957,16 +2968,6 @@ def _marathon_rsi_list(closes: list, period: int = 7) -> float:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
-
-
-def _marathon_bollinger(closes: list, period: int = 20, std_mult: float = 2.0):
-    window = [float(x) for x in closes[-period:]]
-    mean_val = sum(window) / len(window)
-    variance = sum((x - mean_val) ** 2 for x in window) / len(window)
-    std_val = variance ** 0.5
-    upper = mean_val + (std_mult * std_val)
-    lower = mean_val - (std_mult * std_val)
-    return upper, mean_val, lower
 
 
 def _marathon_get_otc_pool(chat_id: int) -> list:
@@ -2993,7 +2994,8 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
 
 def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
     """
-    Fast OTC Exhaustion + Wick Rejection scanner (RSI 7 + BB 20/2.0 + Wick Rejection).
+    OTC Trend-Pullback + Momentum + Impulse Candle strategy:
+    EMA 8/21 trend alignment + 3-bar momentum + RSI 7 pullback + decisive candle body.
     Isolated from Quick Trade functions and SESSION_STATE.
     """
     client = get_active_client(chat_id)
@@ -3008,11 +3010,11 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            candles = client.get_candles(pair, candle_sec, 25, time.time())
+            candles = client.get_candles(pair, candle_sec, 30, time.time())
     except Exception:
         candles = None
 
-    if not candles or len(candles) < 21:
+    if not candles or len(candles) < 24:
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
 
     ordered = sorted(candles, key=lambda x: x["from"])
@@ -3022,63 +3024,53 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     lows = [float(c["min"]) for c in ordered]
 
     last_o, last_c, last_h, last_l = opens[-1], closes[-1], highs[-1], lows[-1]
-    candle_range = max(last_h - last_l, 1e-9)
-    body = abs(last_c - last_o)
-
-    if (body / candle_range) < 0.12:
+    candle_range = last_h - last_l
+    if candle_range <= 1e-9:
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
 
+    body = abs(last_c - last_o)
+    body_ratio = body / candle_range
+
+    # Require a decisive impulse candle, skip dojis and overextended blow-off candles
+    if body_ratio < 0.40 or body_ratio > 0.88:
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout}
+
+    ema8 = _marathon_ema_series(closes, 8)
+    ema21 = _marathon_ema_series(closes, 21)
     rsi7 = _marathon_rsi_list(closes, period=7)
-    upper_bb, _, lower_bb = _marathon_bollinger(closes, period=20, std_mult=2.0)
 
-    lower_wick_ratio = (min(last_o, last_c) - last_l) / candle_range
-    upper_wick_ratio = (last_h - max(last_o, last_c)) / candle_range
-
-    call_score = 0
-    put_score = 0
-
-    if rsi7 <= 25.0:
-        call_score += 35
-    elif rsi7 <= 32.0:
-        call_score += 22
-
-    if last_c <= lower_bb:
-        call_score += 30
-    elif last_l <= lower_bb:
-        call_score += 18
-
-    if lower_wick_ratio >= 0.22:
-        call_score += 25
-    elif lower_wick_ratio >= 0.12:
-        call_score += 12
-
-    if last_c < closes[-2]:
-        call_score += 10
-
-    if rsi7 >= 75.0:
-        put_score += 35
-    elif rsi7 >= 68.0:
-        put_score += 22
-
-    if last_c >= upper_bb:
-        put_score += 30
-    elif last_h >= upper_bb:
-        put_score += 18
-
-    if upper_wick_ratio >= 0.22:
-        put_score += 25
-    elif upper_wick_ratio >= 0.12:
-        put_score += 12
-
-    if last_c > closes[-2]:
-        put_score += 10
+    # 3-bar directional momentum check
+    base_price = closes[-4] if closes[-4] != 0 else closes[-1]
+    mom_pct = ((last_c - base_price) / base_price) * 100.0 if base_price else 0.0
 
     signal = None
-    score = max(call_score, put_score)
-    if call_score >= 60 and call_score > put_score + 12:
+    score = 0
+
+    # --- CALL SETUP: Bullish EMA trend + upward momentum + RSI pullback + bullish close ---
+    if (
+        last_c > last_o
+        and ema8[-1] > ema21[-1]
+        and last_c > ema21[-1]
+        and mom_pct > 0.005
+        and 38.0 <= rsi7 <= 56.0
+        and last_l <= max(ema8[-1], closes[-2])
+    ):
         signal = "CALL"
-    elif put_score >= 60 and put_score > call_score + 12:
+        mom_bonus = min(15.0, mom_pct * 400.0)
+        score = int(min(99, round(55 + (body_ratio * 25) + mom_bonus)))
+
+    # --- PUT SETUP: Bearish EMA trend + downward momentum + RSI bounce + bearish close ---
+    elif (
+        last_c < last_o
+        and ema8[-1] < ema21[-1]
+        and last_c < ema21[-1]
+        and mom_pct < -0.005
+        and 44.0 <= rsi7 <= 62.0
+        and last_h >= min(ema8[-1], closes[-2])
+    ):
         signal = "PUT"
+        mom_bonus = min(15.0, abs(mom_pct) * 400.0)
+        score = int(min(99, round(55 + (body_ratio * 25) + mom_bonus)))
 
     return {
         "pair": pair,
@@ -3246,7 +3238,7 @@ class OTCMarathonSession:
         self.total_losses = 0
         self.total_ties = 0
         self.pair_last_traded = {}
-        self.last_note = f"OTC Exhaustion Marathon active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
+        self.last_note = f"Trend-Pullback + Momentum active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
         _marathon_ensure_log()
 
     def _otc_candidates(self):
@@ -3385,7 +3377,7 @@ class OTCMarathonSession:
                 )
 
                 if not hits:
-                    self.last_note = f"⚡ Fast-scanning {len(candidates)} OTC pairs..."
+                    self.last_note = f"⚡ Fast-scanning {len(candidates)} OTC pairs (EMA 8/21 + Momentum)..."
                     self._update_card(running=True)
                     time.sleep(0.5)
                     continue
@@ -3537,7 +3529,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "⚡ **Strategy:** `OTC Exhaustion (RSI 7 + BB 20/2.0 + Wick)`\n"
+        "⚡ **Strategy:** `Trend Pullback + Momentum (EMA 8/21 + RSI 7)`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
         f"⏱ **Target Expiration:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
