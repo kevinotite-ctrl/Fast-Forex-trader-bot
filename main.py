@@ -2829,7 +2829,7 @@ def qt_custom_amount_step(m):
 
 
 # =========================================================
-# OTC-ONLY MARATHON AUTO-TRADING MODULE (CAPITAL-PRESERVATION ENGINE)
+# OTC-ONLY MARATHON AUTO-TRADING MODULE (BB + RSI + ADX REVERSAL)
 # =========================================================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2958,16 +2958,6 @@ def build_marathon_config(
     }
 
 
-def _marathon_ema_series(values: list, period: int) -> list:
-    if not values:
-        return []
-    k = 2.0 / (period + 1)
-    series = [float(values[0])]
-    for price in values[1:]:
-        series.append((float(price) * k) + (series[-1] * (1.0 - k)))
-    return series
-
-
 def _marathon_rsi_list(closes: list, period: int = 7) -> float:
     if len(closes) < period + 1:
         return 50.0
@@ -2983,6 +2973,43 @@ def _marathon_rsi_list(closes: list, period: int = 7) -> float:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _marathon_bollinger(closes: list, period: int = 20, mult: float = 2.2):
+    if len(closes) < period:
+        return None, None, None
+    window = [float(x) for x in closes[-period:]]
+    mid = sum(window) / period
+    variance = sum((x - mid) ** 2 for x in window) / period
+    std = variance ** 0.5
+    return mid + (mult * std), mid, mid - (mult * std)
+
+
+def _marathon_adx(highs: list, lows: list, closes: list, period: int = 14) -> float:
+    if len(closes) < period + 2:
+        return 20.0
+    plus_dm, minus_dm, tr_list = [], [], []
+    for i in range(1, len(closes)):
+        up_move = float(highs[i]) - float(highs[i - 1])
+        down_move = float(lows[i - 1]) - float(lows[i])
+        plus_dm.append(up_move if (up_move > down_move and up_move > 0) else 0.0)
+        minus_dm.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
+        tr = max(
+            float(highs[i]) - float(lows[i]),
+            abs(float(highs[i]) - float(closes[i - 1])),
+            abs(float(lows[i]) - float(closes[i - 1])),
+        )
+        tr_list.append(tr)
+
+    tr_sum = sum(tr_list[-period:])
+    if tr_sum <= 0:
+        return 20.0
+    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
+    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
+    di_sum = plus_di + minus_di
+    if di_sum <= 0:
+        return 20.0
+    return 100.0 * abs(plus_di - minus_di) / di_sum
 
 
 def _marathon_get_otc_pool(chat_id: int) -> list:
@@ -3009,11 +3036,10 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
 
 def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
     """
-    Closed-Candle Trend Continuation Strategy (Strict EMA 9/21/50 Stack + Closed Impulse + RSI 7):
-    - Drops the unclosed live candle so entries never fire on mid-bar noise.
-    - Requires 3-EMA trend alignment (EMA 9 > EMA 21 > EMA 50 for CALL; reverse for PUT).
-    - Requires last closed candle to close decisively in trend direction without exhaustion.
-    - No counter-trend snapback trades.
+    OTC Bollinger Band (20, 2.2) + RSI(7) + Wick Rejection Reversal with ADX(14) Trend Guard:
+    - Targets OTC mean-reversion snaps at statistical extremes on completed candles.
+    - Requires a clear rejection wick showing price pushing back inside the channel.
+    - Blocks entries when ADX(14) >= 32 (runaway trend protection).
     """
     client = get_active_client(chat_id)
     if not client:
@@ -3025,20 +3051,18 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
 
     exp_sec = int(expiry_sec or 60)
     candle_sec = 30 if exp_sec <= 30 else 60
-    is_two_min_plus = exp_sec > 60
 
     try:
         with IQ_LOCK:
             logging.disable(logging.CRITICAL)
-            candles = client.get_candles(pair, candle_sec, 60, time.time())
+            candles = client.get_candles(pair, candle_sec, 40, time.time())
     except Exception:
         candles = None
 
-    if not candles or len(candles) < 55:
+    if not candles or len(candles) < 30:
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
 
     ordered = sorted(candles, key=lambda x: x["from"])
-    # Strictly evaluate completed/closed candles (exclude currently forming bar)
     closed = ordered[:-1]
 
     closes = [float(c["close"]) for c in closed]
@@ -3047,61 +3071,53 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     lows = [float(c["min"]) for c in closed]
 
     c_open, c_close, c_high, c_low = opens[-1], closes[-1], highs[-1], lows[-1]
-    prev_open, prev_close = opens[-2], closes[-2]
     c_range = max(c_high - c_low, 1e-9)
-    body = abs(c_close - c_open)
-    body_ratio = body / c_range
 
-    # Filter out indecisive dojis (<0.48 body) and parabolic blow-off candles (>0.88 body)
-    if body_ratio < 0.48 or body_ratio > 0.88:
+    upper_bb, mid_bb, lower_bb = _marathon_bollinger(closes, period=20, mult=2.2)
+    if upper_bb is None:
         return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
 
-    ema9 = _marathon_ema_series(closes, 9)
-    ema21 = _marathon_ema_series(closes, 21)
-    ema50 = _marathon_ema_series(closes, 50)
     rsi7 = _marathon_rsi_list(closes, period=7)
+    adx14 = _marathon_adx(highs, lows, closes, period=14)
 
-    # Confirm EMAs are actively fanning out (slope check)
-    ema9_rising = ema9[-1] > ema9[-2] and ema21[-1] > ema21[-2]
-    ema9_falling = ema9[-1] < ema9[-2] and ema21[-1] < ema21[-2]
+    # Skip runaway trends so we never fade a strong directional breakout
+    if adx14 >= 32.0:
+        return {"pair": pair, "signal": None, "score": 0, "rsi": round(rsi7, 1), "payout": payout, "tag": ""}
 
-    # Measure trend separation so flat/choppy markets are skipped
-    spread_pct = (abs(ema9[-1] - ema21[-1]) / c_close) * 100.0 if c_close else 0.0
-    min_spread = 0.004 if is_two_min_plus else 0.003
+    lower_wick_ratio = (min(c_open, c_close) - c_low) / c_range
+    upper_wick_ratio = (c_high - max(c_open, c_close)) / c_range
 
     signal = None
     score = 0
     tag = ""
 
-    # --- BULLISH CLOSED-CANDLE CONTINUATION ---
+    # --- OVERSOLD BAND PIERCE + LOWER WICK REJECTION -> CALL ---
     if (
-        c_close > c_open
-        and c_close > prev_close
-        and ema9[-1] > ema21[-1] > ema50[-1]
-        and ema9_rising
-        and c_low <= ema9[-1] * 1.0005
-        and c_close > ema9[-1]
-        and spread_pct >= min_spread
-        and 46.0 <= rsi7 <= 68.0
+        c_low <= lower_bb
+        and c_close > c_low
+        and lower_wick_ratio >= 0.30
+        and rsi7 <= 24.0
+        and c_close <= mid_bb
     ):
         signal = "CALL"
-        score = int(min(99, round(70 + (body_ratio * 20) + min(10.0, spread_pct * 800.0))))
-        tag = "2M CLOSED TREND" if is_two_min_plus else "1M CLOSED TREND"
+        wick_bonus = min(14.0, lower_wick_ratio * 25.0)
+        rsi_bonus = min(14.0, (24.0 - rsi7) * 1.5)
+        score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
+        tag = "BB+RSI REVERSAL CALL"
 
-    # --- BEARISH CLOSED-CANDLE CONTINUATION ---
+    # --- OVERBOUGHT BAND PIERCE + UPPER WICK REJECTION -> PUT ---
     elif (
-        c_close < c_open
-        and c_close < prev_close
-        and ema9[-1] < ema21[-1] < ema50[-1]
-        and ema9_falling
-        and c_high >= ema9[-1] * 0.9995
-        and c_close < ema9[-1]
-        and spread_pct >= min_spread
-        and 32.0 <= rsi7 <= 54.0
+        c_high >= upper_bb
+        and c_close < c_high
+        and upper_wick_ratio >= 0.30
+        and rsi7 >= 76.0
+        and c_close >= mid_bb
     ):
         signal = "PUT"
-        score = int(min(99, round(70 + (body_ratio * 20) + min(10.0, spread_pct * 800.0))))
-        tag = "2M CLOSED TREND" if is_two_min_plus else "1M CLOSED TREND"
+        wick_bonus = min(14.0, upper_wick_ratio * 25.0)
+        rsi_bonus = min(14.0, (rsi7 - 76.0) * 1.5)
+        score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
+        tag = "BB+RSI REVERSAL PUT"
 
     return {
         "pair": pair,
@@ -3114,7 +3130,7 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
 
 
 def _marathon_scan_all_candidates(chat_id: int, candidates: list, expiry_sec: int, min_payout: float) -> list:
-    """Scans eligible OTC pairs concurrently and ranks the cleanest closed-candle setups first."""
+    """Scans eligible OTC pairs concurrently and ranks the strongest reversal setups first."""
     if not candidates:
         return []
 
@@ -3276,7 +3292,7 @@ class OTCMarathonSession:
         self.total_ties = 0
         self.scan_sweeps = 0
         self.pair_last_traded = {}
-        self.last_note = f"🛡 Closed-Candle Trend Engine active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
+        self.last_note = f"🛡 BB(20,2.2) + RSI(7) + ADX Guard active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
         _marathon_ensure_log()
 
     def _otc_candidates(self):
@@ -3480,7 +3496,7 @@ class OTCMarathonSession:
                 )
 
                 if not hits:
-                    self.last_note = f"🔍 Scanning {len(candidates)} OTC pairs for closed-candle trend (Sweep #{self.scan_sweeps})..."
+                    self.last_note = f"🔍 Scanning {len(candidates)} OTC pairs for BB+RSI reversals (Sweep #{self.scan_sweeps})..."
                     self._update_card(running=True)
                     time.sleep(0.5)
                     continue
@@ -3489,7 +3505,7 @@ class OTCMarathonSession:
                 pair = best["pair"]
                 confirmed_dir = best["signal"]
                 payout_rate = float(best.get("payout") or 0.85)
-                tag = best.get("tag") or "CLOSED TREND"
+                tag = best.get("tag") or "BB+RSI REVERSAL"
                 arrow = "🟢 CALL" if confirmed_dir == "CALL" else "🔴 PUT"
 
                 with self._lock:
@@ -3696,7 +3712,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "🛡 **Engine:** `Closed-Candle EMA 9/21/50 Trend Continuation`\n"
+        "🛡 **Engine:** `BB(20, 2.2) + RSI(7) + Wick Reversal + ADX Guard`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
         f"⏱ **Expiry:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
