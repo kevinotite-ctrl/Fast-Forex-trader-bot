@@ -201,7 +201,8 @@ MARATHON_DEFAULT_OTC_PAIRS = [
     "EURUSD-OTC",
     "GBPUSD-OTC",
     "EURGBP-OTC",
-    "EURJPY-OTC"
+    "EURJPY-OTC",
+    "GBPJPY-OTC"
 ]
 
 
