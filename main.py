@@ -2534,10 +2534,468 @@ def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate:
 
 
 # =========================================================
+# QUICK TRADE MODULE (HIGH-CONFIDENCE REVERSAL + MOMENTUM)
+# =========================================================
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+QT_STATE = {}
+QT_LAST_OUTCOME = {}
+QT_RECOVERY = {}
+QT_SESSION_STATS = {}
+PENDING_QT_CONFIGS = {}
+ACTIVE_QT_SESSIONS = set()
+
+_QT_CANDLE_CACHE = {}
+_QT_CACHE_TTL_SEC = 2.0
+QT_MIN_PAYOUT_PCT = 78
+QT_MIN_READY_SCORE = 76
+
+QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
+QT_PRESETS_USD = [1, 2, 5, 10]
+QT_RECOVERY_MULT = 2.1
+QT_MAX_RECOVERY_NGN = 25000.0
+QT_MAX_RECOVERY_USD = 25.0
+
+QT_EXPIRY_OPTIONS = (
+    (30, "30s"),
+    (60, "1m"),
+    (120, "2m"),
+    (180, "3m"),
+    (300, "5m"),
+)
+
+
+def _safe_edit_message(chat_id: int, message_id: int, text: str, reply_markup=None) -> bool:
+    try:
+        bot.edit_message_text(
+            chat_id=int(chat_id),
+            message_id=int(message_id),
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=reply_markup,
+        )
+        return True
+    except Exception as e:
+        err_low = str(e).lower()
+        if "message is not modified" in err_low:
+            return True
+        if "can't parse entities" in err_low:
+            try:
+                plain_text = text.replace("**", "").replace("`", "")
+                bot.edit_message_text(
+                    chat_id=int(chat_id),
+                    message_id=int(message_id),
+                    text=plain_text,
+                    reply_markup=reply_markup,
+                )
+                return True
+            except Exception:
+                return False
+        return False
+
+
+def qt_is_otc(pair: str) -> bool:
+    return isinstance(pair, str) and pair.strip().upper().endswith("-OTC")
+
+
+def qt_get_otc_pool():
+    pool = [p.strip().upper() for p in OTC_PAIRS if qt_is_otc(p)]
+    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC"]
+
+
+def qt_get_presets(cid: int = None):
+    return QT_PRESETS_NGN if is_real_mode(cid) else QT_PRESETS_USD
+
+
+def qt_max_cap(cid: int = None):
+    return QT_MAX_RECOVERY_NGN if is_real_mode(cid) else QT_MAX_RECOVERY_USD
+
+
+def qt_compute_recovery(lost_stake: float, cid: int = None) -> float:
+    raw = float(lost_stake) * QT_RECOVERY_MULT
+    capped = min(raw, qt_max_cap(cid))
+    return round(capped, 0) if is_real_mode(cid) else round(capped, 2)
+
+
+def qt_stats_key(cid: int):
+    target_cid = int(cid)
+    return (target_cid, get_user_mode(target_cid))
+
+
+def qt_get_stats(cid: int) -> dict:
+    return QT_SESSION_STATS.setdefault(qt_stats_key(cid), {"wins": 0, "losses": 0, "net": 0.0})
+
+
+def qt_record_stat(cid: int, status: str, pnl: float):
+    st = qt_get_stats(cid)
+    if status == "WIN":
+        st["wins"] += 1
+        st["net"] = round(st["net"] + abs(pnl), 2)
+    elif status == "LOSS":
+        st["losses"] += 1
+        st["net"] = round(st["net"] - abs(pnl), 2)
+
+
+def qt_format_stats_bar(cid: int) -> str:
+    target_cid = int(cid)
+    st = qt_get_stats(target_cid)
+    w, l = st["wins"], st["losses"]
+    tot = w + l
+    wr = int(round((w / tot) * 100)) if tot > 0 else 0
+    net = st["net"]
+    if net > 0:
+        net_txt = f"+{format_money(net, target_cid)}"
+    elif net < 0:
+        net_txt = f"-{format_money(abs(net), target_cid)}"
+    else:
+        net_txt = format_money(0, target_cid)
+    return f"📈 **QT Session ({get_user_mode(target_cid)}):** `{w}W / {l}L` (`{wr}%`) • **Net:** `{net_txt}`"
+
+
+def qt_build_bar(score: int) -> str:
+    clamped = max(0, min(100, int(score)))
+    filled = round((clamped / 100) * 8)
+    return ("🟩" * filled) + ("⬜" * (8 - filled))
+
+
+def _qt_get_cached_candles(client, pair: str, candle_size: int, count: int = 40):
+    now = time.time()
+    key = (pair, int(candle_size), int(count))
+    cached = _QT_CANDLE_CACHE.get(key)
+    if cached and (now - cached[0]) < _QT_CACHE_TTL_SEC:
+        return cached[1]
+
+    raw = None
+    try:
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            raw = client.get_candles(pair, int(candle_size), int(count), now)
+    except Exception:
+        raw = None
+
+    if raw:
+        _QT_CANDLE_CACHE[key] = (now, raw)
+    return raw
+
+
+def _qt_calc_rsi7(close: pd.Series) -> float:
+    if len(close) < 8:
+        return 50.0
+    try:
+        val = float(calc_rsi(close, 7).iloc[-1])
+        return val if pd.notna(val) else 50.0
+    except Exception:
+        return 50.0
+
+
+def _qt_calc_adx14(df: pd.DataFrame) -> float:
+    if len(df) < 16:
+        return 20.0
+    highs = df["max"].astype(float).tolist() if "max" in df.columns else df["close"].astype(float).tolist()
+    lows = df["min"].astype(float).tolist() if "min" in df.columns else df["close"].astype(float).tolist()
+    closes = df["close"].astype(float).tolist()
+    period = 14
+    plus_dm, minus_dm, tr_list = [], [], []
+    for i in range(1, len(closes)):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        plus_dm.append(up_move if (up_move > down_move and up_move > 0) else 0.0)
+        minus_dm.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        tr_list.append(tr)
+    tr_sum = sum(tr_list[-period:])
+    if tr_sum <= 0:
+        return 20.0
+    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
+    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
+    if (plus_di + minus_di) <= 0:
+        return 20.0
+    return 100.0 * abs(plus_di - minus_di) / (plus_di + minus_di)
+
+
+def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> dict:
+    """
+    High-confidence dual scanner:
+    1. Reversal (BB 20, 2.0 + RSI 7 <=28 / >=72 + Wick >=0.25 + ADX < 32).
+    2. Momentum (EMA 9/21 aligned + ADX >= 25 + Clean Body 0.50..0.85 + Safe RSI).
+    Requires score >= QT_MIN_READY_SCORE for a valid signal.
+    """
+    pair = pair.strip().upper()
+    payout_pct = int(round((float(get_payout(pair) or 0.0)) * 100))
+    candle_size = 30 if int(duration_sec or 60) <= 30 else 60
+
+    empty = {
+        "pair": pair,
+        "signal": None,
+        "rsi": 50.0,
+        "mom_pct": 0.0,
+        "mom_badge": "🐢 Flat",
+        "zone_emoji": "⚪",
+        "zone_label": "No Setup",
+        "score": 0,
+        "payout": payout_pct,
+        "tag": "",
+    }
+
+    if payout_pct < QT_MIN_PAYOUT_PCT:
+        return empty
+
+    client = get_active_client(cid) or get_active_client(OWNER_ID)
+    if not client:
+        return empty
+
+    raw = _qt_get_cached_candles(client, pair, candle_size, count=40)
+    if not raw or len(raw) < 22:
+        return empty
+
+    ordered = sorted(raw, key=lambda x: x["from"])
+    df = pd.DataFrame(ordered[:-1])
+    if len(df) < 21:
+        return empty
+
+    close = df["close"].astype(float)
+    open_ = df["open"].astype(float)
+    high = df["max"].astype(float) if "max" in df.columns else close
+    low = df["min"].astype(float) if "min" in df.columns else close
+
+    r7 = _qt_calc_rsi7(close)
+    adx14 = _qt_calc_adx14(df)
+
+    c_now = float(close.iloc[-1])
+    o_now = float(open_.iloc[-1])
+    h_now = float(high.iloc[-1])
+    l_now = float(low.iloc[-1])
+    c_prev = float(close.iloc[-2])
+    c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
+
+    mom_pct = ((c_now - c_3bar) / max(abs(c_3bar), 1e-10)) * 100.0
+    if mom_pct >= 0.03:
+        mom_badge = f"🚀 +{mom_pct:.2f}%"
+    elif mom_pct <= -0.03:
+        mom_badge = f"📉 {mom_pct:.2f}%"
+    else:
+        mom_badge = f"🐢 {mom_pct:+.2f}%"
+
+    c_range = max(h_now - l_now, 1e-10)
+    body_ratio = abs(c_now - o_now) / c_range
+    lower_wick = (min(o_now, c_now) - l_now) / c_range
+    upper_wick = (h_now - max(o_now, c_now)) / c_range
+
+    # --- 1. High-Confidence BB(20, 2.0) + RSI(7) + Wick Rejection Reversal ---
+    bb_win = close.iloc[-20:]
+    bb_mid = float(bb_win.mean())
+    bb_std = float(bb_win.std(ddof=0))
+    bb_upper = bb_mid + (2.0 * bb_std)
+    bb_lower = bb_mid - (2.0 * bb_std)
+
+    rev_signal = None
+    rev_score = 0
+    if adx14 < 32.0:
+        if l_now <= bb_lower and c_now > l_now and lower_wick >= 0.25 and r7 <= 28.0 and c_now <= bb_mid:
+            rev_signal = "CALL"
+            rev_score = int(min(99, round(74 + min(13.0, lower_wick * 24.0) + min(12.0, (28.0 - r7) * 1.4))))
+        elif h_now >= bb_upper and c_now < h_now and upper_wick >= 0.25 and r7 >= 72.0 and c_now >= bb_mid:
+            rev_signal = "PUT"
+            rev_score = int(min(99, round(74 + min(13.0, upper_wick * 24.0) + min(12.0, (r7 - 72.0) * 1.4))))
+
+    # --- 2. High-Confidence Trend Momentum (EMA 9/21 + ADX >= 25 + Clean Body + Safe RSI) ---
+    ema9 = float(close.ewm(9, adjust=False).mean().iloc[-1])
+    ema21 = float(close.ewm(21, adjust=False).mean().iloc[-1])
+
+    mom_signal = None
+    mom_score = 0
+    if adx14 >= 25.0 and 0.50 <= body_ratio <= 0.85:
+        if ema9 > ema21 and c_now > ema9 and c_now > o_now and c_now > c_prev and 50.0 <= r7 <= 66.0:
+            mom_signal = "CALL"
+            mom_score = int(min(96, round(74 + min(10.0, (adx14 - 25.0) * 0.6) + min(12.0, body_ratio * 14.0))))
+        elif ema9 < ema21 and c_now < ema9 and c_now < o_now and c_now < c_prev and 34.0 <= r7 <= 50.0:
+            mom_signal = "PUT"
+            mom_score = int(min(96, round(74 + min(10.0, (adx14 - 25.0) * 0.6) + min(12.0, body_ratio * 14.0))))
+
+    candidates = []
+    if rev_signal and rev_score >= QT_MIN_READY_SCORE:
+        candidates.append((rev_signal, rev_score, "BB+RSI REV"))
+    if mom_signal and mom_score >= QT_MIN_READY_SCORE:
+        candidates.append((mom_signal, mom_score, "MOMENTUM"))
+
+    if not candidates:
+        empty["rsi"] = round(r7, 1)
+        empty["mom_pct"] = round(mom_pct, 3)
+        empty["mom_badge"] = mom_badge
+        return empty
+
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    signal, score, tag = candidates[0]
+
+    return {
+        "pair": pair,
+        "signal": signal,
+        "rsi": round(r7, 1),
+        "mom_pct": round(mom_pct, 3),
+        "mom_badge": mom_badge,
+        "zone_emoji": "🟢" if signal == "CALL" else "🔴",
+        "zone_label": tag,
+        "score": score,
+        "payout": payout_pct,
+        "tag": tag,
+    }
+
+
+def qt_scan_all_otc(duration_sec: int = 60, cid: int = OWNER_ID):
+    """Silently scans all OTC pairs in parallel and returns high-confidence ready setups."""
+    pool = [p for p in qt_get_otc_pool() if not is_pair_blocked(p)]
+    if not pool:
+        return []
+
+    ready = []
+    workers = min(8, len(pool))
+    with ThreadPoolExecutor(max_workers=workers) as pool_exec:
+        futures = {
+            pool_exec.submit(qt_scan_otc_pair, p, duration_sec, cid): p
+            for p in pool
+        }
+        for fut in as_completed(futures):
+            try:
+                res = fut.result()
+                if res and res.get("signal") in ("CALL", "PUT") and res.get("score", 0) >= QT_MIN_READY_SCORE:
+                    ready.append(res)
+            except Exception:
+                continue
+
+    ready.sort(key=lambda x: (x["score"], x["payout"]), reverse=True)
+    return ready
+
+
+def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
+    mode_lbl = get_user_mode(cid)
+    header = (
+        f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({mode_lbl})**\n"
+        if is_recovery
+        else f"📡 **PRO LIVE SCANNER • HIGH CONFIDENCE ({mode_lbl})**\n"
+    )
+    lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
+    for s in scans:
+        bar = qt_build_bar(s["score"])
+        badge = "🟢 CALL" if s["signal"] == "CALL" else "🔴 PUT"
+        name = PAIR_EMOJI.get(s["pair"], s["pair"])
+        tag_lbl = f" • `{s['tag']}`" if s.get("tag") else ""
+        lines.append(
+            f"{s['zone_emoji']} **{name}** • {badge}{tag_lbl} • `{s['payout']}%`\n"
+            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | RSI(7): `{s['rsi']}`"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    return "\n".join(lines)
+
+
+def qt_new_opportunity_markup():
+    mk = types.InlineKeyboardMarkup(row_width=1)
+    mk.add(
+        types.InlineKeyboardButton("🔄 New Opportunity", callback_data="qt_scan"),
+        types.InlineKeyboardButton("🧹 Reset QT Stats", callback_data="qt_reset_stats"),
+        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+    )
+    return mk
+
+
+def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int, cid: int = OWNER_ID):
+    target_cid = int(cid)
+    pair = pair.strip().upper()
+    if not qt_is_otc(pair):
+        return False, None, False, "Only -OTC pairs allowed in Quick Trade"
+    client = get_active_client(target_cid)
+    if not client:
+        return False, None, False, "IQ Option not connected"
+
+    bal_mode = get_user_mode(target_cid)
+    iq_dir = "call" if str(direction).upper() == "CALL" else "put"
+
+    if duration_sec == 30 and hasattr(client, "buy_digital_spot"):
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                client.change_balance(bal_mode)
+                order_id = client.buy_digital_spot(pair, float(amount), iq_dir, 1)
+            if order_id and str(order_id).lower() != "error":
+                if target_cid == int(OWNER_ID):
+                    STATS["daily_trades"] += 1
+                acc_lbl = get_active_email(target_cid) or bal_mode
+                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount, target_cid)} (30s) on {acc_lbl}"
+        except Exception:
+            pass
+
+    exp_min = max(1, int(round(int(duration_sec or 60) / 60.0)))
+    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=exp_min * 60, cid=target_cid)
+    return ok, trade_id, False, msg
+
+
+def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate: float, is_digital: bool, cid: int = OWNER_ID, max_wait_sec: int = 240):
+    if not trade_id:
+        return "LOSS", -abs(float(stake))
+
+    time.sleep(max(5, int(duration_sec)) + 2)
+    start_ts = time.time()
+    poll_interval = 2.0
+
+    while (time.time() - start_ts) < max_wait_sec:
+        client = get_active_client(cid)
+        if not client:
+            time.sleep(2.0)
+            continue
+
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+
+                if is_digital and hasattr(client, "check_win_digital_v2"):
+                    done, pnl = client.check_win_digital_v2(trade_id)
+                    if done:
+                        pnl_val = float(pnl or 0.0)
+                        if pnl_val > 0:
+                            return "WIN", round(pnl_val, 2)
+                        return "LOSS", -abs(float(stake))
+
+                if hasattr(client, "check_win_v4"):
+                    res = client.check_win_v4(trade_id)
+                    status, pnl = _parse_win_response(res, stake, payout_rate)
+                    if status in ("WIN", "LOSS"):
+                        return status, pnl
+
+                if hasattr(client, "check_win_v3"):
+                    profit = client.check_win_v3(trade_id)
+                    if profit is not None:
+                        p_val = float(profit)
+                        if p_val > 0:
+                            return "WIN", round(p_val, 2)
+                        if p_val < 0:
+                            return "LOSS", -abs(float(stake))
+
+        except Exception:
+            pass
+
+        time.sleep(poll_interval)
+        if time.time() - start_ts > 45:
+            poll_interval = 3.0
+
+    try:
+        curr_bal = get_real_balance(cid=cid)
+        prev_bal = STATS.get("real_balance", curr_bal) if int(cid) == int(OWNER_ID) else curr_bal
+        if curr_bal > prev_bal + 0.01:
+            return "WIN", round(curr_bal - prev_bal, 2)
+    except Exception:
+        pass
+
+    return "LOSS", -abs(float(stake))
+
+
+# =========================================================
 # GUIDED FLOW: SCAN -> CHOOSE PAIR -> CHOOSE STAKE -> CHOOSE EXPIRY -> FIRE
 # =========================================================
 def qt_render_pair_picker(cid: int, message_id: int):
-    """Step 1: Silently scan and present ready pairs with good setups."""
+    """Step 1: Silently scan and present high-confidence ready pairs."""
     target_cid = int(cid)
     if target_cid in ACTIVE_QT_SESSIONS:
         bot.send_message(target_cid, "⚡ A Quick Trade is already active. Please wait for it to finish.")
@@ -2546,7 +3004,7 @@ def qt_render_pair_picker(cid: int, message_id: int):
     _safe_edit_message(
         target_cid,
         message_id,
-        "🔍 **Scanning OTC pairs for Reversal & Momentum setups...**",
+        "🔍 **Swift-scanning OTC pairs for high-confidence setups...**",
     )
 
     ready = qt_scan_all_otc(duration_sec=60, cid=target_cid)
@@ -2562,7 +3020,7 @@ def qt_render_pair_picker(cid: int, message_id: int):
             f"💰 **Balance:** `{format_money(bal, target_cid)}`",
             qt_format_stats_bar(target_cid),
             "━━━━━━━━━━━━━━━━━━━━━━",
-            "✅ **Ready Setups (Tap a pair to lock it):**\n",
+            "✅ **High-Confidence Ready Setups (Tap a pair):**\n",
         ]
         for item in ready[:8]:
             pair = item["pair"]
@@ -2575,7 +3033,7 @@ def qt_render_pair_picker(cid: int, message_id: int):
             )
             kb.row(
                 types.InlineKeyboardButton(
-                    f"{'🟢' if sig == 'CALL' else '🔴'} {pair} ({item['payout']}% • {sig})",
+                    f"{'🟢' if sig == 'CALL' else '🔴'} {pair} ({item['payout']}% • {item['score']}% {sig})",
                     callback_data=f"qt_pair:{pair}",
                 )
             )
@@ -2589,8 +3047,8 @@ def qt_render_pair_picker(cid: int, message_id: int):
             f"💰 **Balance:** `{format_money(bal, target_cid)}`\n"
             f"{qt_format_stats_bar(target_cid)}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            "⏳ **No pair has hit a strong setup right now.**\n"
-            "Tap **🔄 Refresh Scan** or choose a pair below (once you set stake & expiry, it will scan & wait up to 90s for a valid trigger):"
+            f"⏳ **No pair is at `{QT_MIN_READY_SCORE}%+` confidence right now.**\n"
+            "Tap **🔄 Refresh Scan** for fresh setups, or pick a pair below to wait up to 90s for a valid trigger:"
         )
         for pair in pool:
             pay_pct = int(round((float(get_payout(pair) or 0.85)) * 100))
@@ -2688,7 +3146,7 @@ def qt_render_expiry_picker(cid: int, message_id: int):
 
 
 def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, expiry_sec: int):
-    """Step 4: Scans chosen pair for Reversal/Momentum setup, executes trade, and posts terminal result."""
+    """Step 4: Confirms high-confidence Reversal/Momentum setup on chosen pair, executes, and reports."""
     target_cid = int(cid)
     ACTIVE_QT_SESSIONS.add(target_cid)
     mode_lbl = get_user_mode(target_cid)
@@ -2701,7 +3159,7 @@ def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, exp
         while time.time() < deadline:
             tick += 1
             res = qt_scan_otc_pair(pair, duration_sec=expiry_sec, cid=target_cid)
-            if res and res.get("signal") in ("CALL", "PUT"):
+            if res and res.get("signal") in ("CALL", "PUT") and res.get("score", 0) >= QT_MIN_READY_SCORE:
                 hit = res
                 break
             if tick == 1 or tick % 10 == 0:
@@ -2715,7 +3173,7 @@ def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, exp
                         f"📌 **Pair:** **{disp}**\n"
                         f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
                         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"📡 Waiting for clean BB+RSI Reversal or Momentum trigger..."
+                        f"📡 Waiting for `{QT_MIN_READY_SCORE}%+` Reversal or Momentum confirmation..."
                     ),
                 )
             time.sleep(0.5)
@@ -2736,7 +3194,7 @@ def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, exp
                     f"📌 **Pair:** **{disp}**\n"
                     f"💵 **Stake:** `{format_money(stake, target_cid)}` *(Untouched)*\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📡 No valid Reversal or Momentum setup confirmed within 90s."
+                    f"📡 No `{QT_MIN_READY_SCORE}%+` setup confirmed within 90s. Capital protected."
                 ),
                 reply_markup=kb,
             )
@@ -2747,7 +3205,7 @@ def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, exp
         payout_rate = payout_pct / 100.0
         arrow = "🟢 CALL" if direction == "CALL" else "🔴 PUT"
         tag = hit.get("tag") or "SETUP"
-        score = hit.get("score", 75)
+        score = hit.get("score", QT_MIN_READY_SCORE)
         rsi_val = hit.get("rsi", 50.0)
 
         _safe_edit_message(
@@ -2759,7 +3217,7 @@ def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, exp
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📌 **Pair:** **{disp}** (`{payout_pct}%`)\n"
                 f"🎯 **Signal:** {arrow} • `{tag}`\n"
-                f"📊 **Quality:** `{score}%`  |  `RSI(7): {rsi_val}`\n"
+                f"📊 **Confidence:** `{score}%`  |  `RSI(7): {rsi_val}`\n"
                 f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📡 Submitting execution request..."
