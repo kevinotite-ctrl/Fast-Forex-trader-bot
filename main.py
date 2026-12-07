@@ -2829,7 +2829,7 @@ def qt_custom_amount_step(m):
 
 
 # =========================================================
-# OTC-ONLY MARATHON AUTO-TRADING MODULE (SWIFT + FALLBACK ENGINE)
+# OTC-ONLY MARATHON AUTO-TRADING MODULE (PURE BB+RSI+ADX ENGINE)
 # =========================================================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2884,14 +2884,14 @@ def _marathon_default_stake(bal: float, base_pct: float, cid: int = None) -> flo
 
 
 def _marathon_default_target(bal: float, base_stake: float, cid: int = None) -> float:
-    """Swift default profit target: ~5% of balance or 3.5x base stake."""
-    raw = max(float(bal) * 0.05, float(base_stake) * 3.5)
+    """Default session profit target: ~15% of balance or 3.5x base stake."""
+    raw = max(float(bal) * 0.15, float(base_stake) * 3.5)
     return _marathon_round_stake(raw, cid=cid)
 
 
 def _marathon_default_stop_loss(bal: float, base_stake: float, cid: int = None) -> float:
-    """Default hard session stop-loss: ~8% of balance or 3.5x base stake."""
-    raw = max(float(bal) * 0.08, float(base_stake) * 3.5)
+    """Default hard session stop-loss: ~20% of balance or 4x base stake."""
+    raw = max(float(bal) * 0.20, float(base_stake) * 4.0)
     return _marathon_round_stake(raw, cid=cid)
 
 
@@ -2909,7 +2909,7 @@ def build_marathon_config(
     preset_key: str = "balanced",
     custom_stake=None,
     expiry_sec: int = 60,
-    max_martingale: int = 1,
+    max_martingale: int = 0,
     target_profit=None,
     stop_loss=None,
     cid: int = None,
@@ -3057,7 +3057,7 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
 
 def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
     """
-    Swift OTC Reversal Scanner:
+    Pure OTC Reversal Scanner (No Unfiltered Fallback):
     - Uses brief 2s candle caching to keep parallel sweeps fast.
     - Evaluates completed candles with Bollinger Bands (20, 2.0), RSI(7), wick rejection, and ADX(14) guard.
     """
@@ -3094,7 +3094,7 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
     rsi7 = _marathon_rsi_list(closes, period=7)
     adx14 = _marathon_adx(highs, lows, closes, period=14)
 
-    if adx14 >= 36.0:
+    if adx14 >= 35.0:
         return {"pair": pair, "signal": None, "score": 0, "rsi": round(rsi7, 1), "payout": payout, "tag": ""}
 
     lower_wick_ratio = (min(c_open, c_close) - c_low) / c_range
@@ -3115,7 +3115,7 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
         wick_bonus = min(14.0, lower_wick_ratio * 25.0)
         rsi_bonus = min(14.0, (30.0 - rsi7) * 1.3)
         score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
-        tag = "SWIFT BB+RSI CALL"
+        tag = "BB+RSI CALL"
 
     elif (
         c_high >= upper_bb
@@ -3128,7 +3128,7 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
         wick_bonus = min(14.0, upper_wick_ratio * 25.0)
         rsi_bonus = min(14.0, (rsi7 - 70.0) * 1.3)
         score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
-        tag = "SWIFT BB+RSI PUT"
+        tag = "BB+RSI PUT"
 
     return {
         "pair": pair,
@@ -3138,53 +3138,6 @@ def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout
         "payout": payout,
         "tag": tag,
     }
-
-
-def _marathon_scan_fallback_momentum(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
-    """
-    Lightweight fallback when BB+RSI reversals are quiet:
-    - Uses completed candles and the existing 2s cache.
-    - Requires a clean directional closed candle (body >= 0.45) and non-extreme RSI(7).
-    """
-    client = get_active_client(chat_id)
-    if not client:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": 0.0, "tag": ""}
-
-    payout = float(get_payout(pair) or 0.0)
-    if payout < float(min_payout):
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
-
-    exp_sec = int(expiry_sec or 60)
-    candle_sec = 30 if exp_sec <= 30 else 60
-    candles = _marathon_get_cached_candles(client, pair, candle_sec, count=25)
-    if not candles or len(candles) < 15:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
-
-    ordered = sorted(candles, key=lambda x: x["from"])
-    closed = ordered[:-1]
-    closes = [float(c["close"]) for c in closed]
-    opens = [float(c["open"]) for c in closed]
-    highs = [float(c["max"]) for c in closed]
-    lows = [float(c["min"]) for c in closed]
-
-    c_open, c_close, c_high, c_low = opens[-1], closes[-1], highs[-1], lows[-1]
-    prev_close = closes[-2]
-    c_range = max(c_high - c_low, 1e-9)
-    body_ratio = abs(c_close - c_open) / c_range
-    rsi7 = _marathon_rsi_list(closes, period=7)
-
-    if body_ratio < 0.45 or body_ratio > 0.90:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": round(rsi7, 1), "payout": payout, "tag": ""}
-
-    if c_close > c_open and c_close > prev_close and 38.0 <= rsi7 <= 65.0:
-        score = int(min(85, round(62 + body_ratio * 20)))
-        return {"pair": pair, "signal": "CALL", "score": score, "rsi": round(rsi7, 1), "payout": payout, "tag": "FALLBACK CALL"}
-
-    if c_close < c_open and c_close < prev_close and 35.0 <= rsi7 <= 62.0:
-        score = int(min(85, round(62 + body_ratio * 20)))
-        return {"pair": pair, "signal": "PUT", "score": score, "rsi": round(rsi7, 1), "payout": payout, "tag": "FALLBACK PUT"}
-
-    return {"pair": pair, "signal": None, "score": 0, "rsi": round(rsi7, 1), "payout": payout, "tag": ""}
 
 
 def _marathon_scan_all_candidates(chat_id: int, candidates: list, expiry_sec: int, min_payout: float) -> list:
@@ -3350,9 +3303,7 @@ class OTCMarathonSession:
         self.total_ties = 0
         self.scan_sweeps = 0
         self.pair_last_traded = {}
-        self.last_trade_ts = time.time()
-        self.fallback_after_sec = 180
-        self.last_note = f"⚡ Swift BB+RSI Engine armed ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
+        self.last_note = f"⚡ Pure BB(20,2.0)+RSI(7)+ADX Guard armed ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
         _marathon_ensure_log()
 
     def _otc_candidates(self):
@@ -3535,7 +3486,6 @@ class OTCMarathonSession:
                     self.current_stake = _marathon_round_stake(
                         min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
                     )
-                    self.last_trade_ts = time.time()
                     if self.stop_requested:
                         break
 
@@ -3555,22 +3505,7 @@ class OTCMarathonSession:
                 )
 
                 if not hits:
-                    quiet_sec = time.time() - self.last_trade_ts
-                    if quiet_sec >= self.fallback_after_sec:
-                        fb_hits = []
-                        for p, pay in candidates:
-                            res = _marathon_scan_fallback_momentum(
-                                self.chat_id, p, exp_sec, self.cfg.get("min_payout", 0.80)
-                            )
-                            if res and res.get("signal") in ("CALL", "PUT"):
-                                res["payout"] = pay
-                                fb_hits.append(res)
-                        if fb_hits:
-                            fb_hits.sort(key=lambda x: (x["score"], x["payout"]), reverse=True)
-                            hits = fb_hits
-
-                if not hits:
-                    self.last_note = f"⚡ Swift-scanning {len(candidates)} OTC pairs (Sweep #{self.scan_sweeps})..."
+                    self.last_note = f"⚡ Scanning {len(candidates)} OTC pairs for BB+RSI reversals (Sweep #{self.scan_sweeps})..."
                     self._update_card(running=True)
                     time.sleep(0.15)
                     continue
@@ -3579,7 +3514,7 @@ class OTCMarathonSession:
                 pair = best["pair"]
                 confirmed_dir = best["signal"]
                 payout_rate = float(best.get("payout") or 0.85)
-                tag = best.get("tag") or "SWIFT BB+RSI"
+                tag = best.get("tag") or "BB+RSI"
                 arrow = "🟢 CALL" if confirmed_dir == "CALL" else "🔴 PUT"
 
                 with self._lock:
@@ -3621,7 +3556,6 @@ class OTCMarathonSession:
                         STATS["daily_trades"] += 1
 
                     self.pair_last_traded[pair] = time.time()
-                    self.last_trade_ts = time.time()
                     self.last_note = (
                         f"⚡ IN MARKET: {pair} {arrow} • "
                         f"{format_user_money(self.chat_id, stake)} ({exp_txt})"
@@ -3762,13 +3696,13 @@ def render_marathon_preview(chat_id: int, message_id: int):
     bal = float(get_real_balance(cid=target_cid) or 0.0)
     effective_bal = bal if bal > 0 else (100000.0 if is_real_mode(target_cid) else 1000.0)
     cfg = PENDING_MARATHON_CONFIGS.get(target_cid) or build_marathon_config(
-        effective_bal, "balanced", expiry_sec=60, max_martingale=1, cid=target_cid
+        effective_bal, "balanced", expiry_sec=60, max_martingale=0, cid=target_cid
     )
     PENDING_MARATHON_CONFIGS[target_cid] = cfg
 
     exp_sec = int(cfg.get("expiry_sec", 60))
     exp_txt = _marathon_format_expiry(exp_sec)
-    mg_steps = int(cfg.get("max_martingale", 1))
+    mg_steps = int(cfg.get("max_martingale", 0))
     target_val = float(
         cfg.get("target_profit") or _marathon_default_target(effective_bal, cfg["base_stake"], cid=target_cid)
     )
@@ -3779,11 +3713,11 @@ def render_marathon_preview(chat_id: int, message_id: int):
     cur = get_user_currency(target_cid)
 
     text = (
-        "⚡ **OTC MARATHON • SWIFT PREVIEW**\n"
+        "⚡ **OTC MARATHON • PURE BB+RSI PREVIEW**\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "⚡ **Engine:** `Swift BB(20, 2.0) + RSI(7) + Fallback`\n"
+        "🛡 **Engine:** `BB(20, 2.0) + RSI(7) + Wick + ADX Guard`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
         f"⏱ **Expiry:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
@@ -3864,7 +3798,7 @@ def _marathon_custom_stake_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=amt,
         expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 1),
+        max_martingale=prev.get("max_martingale", 0),
         target_profit=prev.get("target_profit"),
         stop_loss=prev.get("stop_loss"),
         cid=cid,
@@ -3896,7 +3830,7 @@ def _marathon_custom_target_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=custom_st,
         expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 1),
+        max_martingale=prev.get("max_martingale", 0),
         target_profit=target_amt,
         stop_loss=prev.get("stop_loss"),
         cid=cid,
@@ -3928,7 +3862,7 @@ def _marathon_custom_sl_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=custom_st,
         expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 1),
+        max_martingale=prev.get("max_martingale", 0),
         target_profit=prev.get("target_profit"),
         stop_loss=sl_amt,
         cid=cid,
@@ -3959,7 +3893,7 @@ def _marathon_custom_expiry_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None,
         expiry_sec=exp_sec,
-        max_martingale=prev.get("max_martingale", 1),
+        max_martingale=prev.get("max_martingale", 0),
         target_profit=prev.get("target_profit"),
         stop_loss=prev.get("stop_loss"),
         cid=cid,
@@ -4009,7 +3943,7 @@ def handle_marathon_callback(call) -> bool:
             eff_bal,
             preset_key=preset_key,
             expiry_sec=prev.get("expiry_sec", 60),
-            max_martingale=prev.get("max_martingale", 1),
+            max_martingale=prev.get("max_martingale", 0),
             target_profit=prev.get("target_profit"),
             stop_loss=prev.get("stop_loss"),
             cid=cid,
@@ -4049,7 +3983,7 @@ def handle_marathon_callback(call) -> bool:
             preset_key=prev.get("preset_key", "balanced"),
             custom_stake=prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None,
             expiry_sec=exp_sec,
-            max_martingale=prev.get("max_martingale", 1),
+            max_martingale=prev.get("max_martingale", 0),
             target_profit=prev.get("target_profit"),
             stop_loss=prev.get("stop_loss"),
             cid=cid,
@@ -4106,7 +4040,7 @@ def handle_marathon_callback(call) -> bool:
         if cid in ACTIVE_MARATHONS:
             bot.answer_callback_query(call.id, "Marathon is already running!", show_alert=True)
             return True
-        bot.answer_callback_query(call.id, "Launching Swift OTC Marathon!")
+        bot.answer_callback_query(call.id, "Launching Pure BB+RSI OTC Marathon!")
         bal = float(get_real_balance(cid=cid) or 0.0)
         eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
         cfg = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", cid=cid)
