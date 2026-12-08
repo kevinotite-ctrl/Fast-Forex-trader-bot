@@ -2534,8 +2534,8 @@ ACTIVE_QT_SESSIONS = set()
 
 _QT_CANDLE_CACHE = {}
 _QT_CACHE_TTL_SEC = 2.0
-QT_MIN_PAYOUT_PCT = 78
-QT_MIN_READY_SCORE = 76
+QT_MIN_PAYOUT_PCT = 75
+QT_MIN_READY_SCORE = 72
 
 QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
 QT_PRESETS_USD = [1, 2, 5, 10]
@@ -2587,7 +2587,7 @@ def qt_is_otc(pair: str) -> bool:
 
 def qt_get_otc_pool():
     pool = [p.strip().upper() for p in OTC_PAIRS if qt_is_otc(p)]
-    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC"]
+    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC", "USDJPY-OTC", "AUDUSD-OTC"]
 
 
 def qt_get_presets(cid: int = None):
@@ -2982,7 +2982,7 @@ def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate:
 # GUIDED FLOW: SCAN -> CHOOSE PAIR -> CHOOSE STAKE -> CHOOSE EXPIRY -> FIRE
 # =========================================================
 def qt_render_pair_picker(cid: int, message_id: int):
-    """Step 1: Silently scan and present high-confidence ready pairs."""
+    """Step 1: Silently scan and present high-confidence ready pairs (always shows clickable pairs)."""
     target_cid = int(cid)
     if target_cid in ACTIVE_QT_SESSIONS:
         bot.send_message(target_cid, "⚡ A Quick Trade is already active. Please wait for it to finish.")
@@ -3002,12 +3002,12 @@ def qt_render_pair_picker(cid: int, message_id: int):
     if ready:
         lines = [
             f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`",
-            f"📌 **STEP 1/3: CHOOSE PAIR**",
-            f"━━━━━━━━━━━━━━━━━━━━━━",
+            "📌 **STEP 1/3: CHOOSE PAIR**",
+            "━━━━━━━━━━━━━━━━━━━━━━",
             f"💰 **Balance:** `{format_money(bal, target_cid)}`",
             qt_format_stats_bar(target_cid),
             "━━━━━━━━━━━━━━━━━━━━━━",
-            "✅ **High-Confidence Ready Setups (Tap a pair):**\n",
+            "✅ **Ready Setups Found (Tap a pair):**\n",
         ]
         for item in ready[:8]:
             pair = item["pair"]
@@ -3026,20 +3026,28 @@ def qt_render_pair_picker(cid: int, message_id: int):
             )
         text = "\n".join(lines)
     else:
-        pool = [p for p in qt_get_otc_pool() if not is_pair_blocked(p)][:6]
+        pool = [p for p in qt_get_otc_pool() if not is_pair_blocked(p)]
+        if not pool:
+            pool = ["EURUSD-OTC", "GBPUSD-OTC", "USDJPY-OTC", "AUDUSD-OTC"]
+
         text = (
             f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-            f"📌 **STEP 1/3: CHOOSE PAIR**\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📌 **STEP 1/3: CHOOSE PAIR**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 **Balance:** `{format_money(bal, target_cid)}`\n"
             f"{qt_format_stats_bar(target_cid)}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏳ **No pair is at `{QT_MIN_READY_SCORE}%+` confidence right now.**\n"
-            "Tap **🔄 Refresh Scan** for fresh setups, or pick a pair below to wait up to 90s for a valid trigger:"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⏳ **No pair hit `{QT_MIN_READY_SCORE}%+` on this exact candle.**\n"
+            "👇 **Pick any pair below** (once you choose Stake & Expiry, the bot will scan & fire automatically as soon as a valid setup confirms):"
         )
-        for pair in pool:
+        for pair in pool[:8]:
             pay_pct = int(round((float(get_payout(pair) or 0.85)) * 100))
-            kb.row(types.InlineKeyboardButton(f"📊 {pair} ({pay_pct}%)", callback_data=f"qt_pair:{pair}"))
+            kb.row(
+                types.InlineKeyboardButton(
+                    f"📊 {pair} ({pay_pct}%)",
+                    callback_data=f"qt_pair:{pair}",
+                )
+            )
 
     kb.row(
         types.InlineKeyboardButton("🔄 Refresh Scan", callback_data="qt_scan"),
@@ -3066,11 +3074,11 @@ def qt_render_stake_picker(cid: int, message_id: int):
 
     text = (
         f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-        f"📌 **STEP 2/3: CHOOSE STAKE**\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📌 **STEP 2/3: CHOOSE STAKE**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 **Selected Pair:** **{disp}**\n"
         f"💰 **Balance:** `{format_money(bal, target_cid)}`\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
         "💵 **Select your stake amount:**"
     )
 
@@ -3107,11 +3115,11 @@ def qt_render_expiry_picker(cid: int, message_id: int):
 
     text = (
         f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-        f"📌 **STEP 3/3: CHOOSE EXPIRY**\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📌 **STEP 3/3: CHOOSE EXPIRY**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 **Selected Pair:** **{disp}**\n"
         f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⏱ **Choose expiry — the bot will scan & execute immediately:**"
     )
 
@@ -3366,6 +3374,7 @@ def handle_quick_trade_callback(call) -> bool:
         data in (
             "qt_scan",
             "qt_start",
+            "qt_rescan",
             "qt_custom_stake",
             "qt_custom_exp",
             "qt_back_stake",
@@ -3382,7 +3391,7 @@ def handle_quick_trade_callback(call) -> bool:
     cid = int(call.message.chat.id)
     mid = call.message.message_id
 
-    if data in ("qt_scan", "qt_start"):
+    if data in ("qt_scan", "qt_start", "qt_rescan"):
         if cid in ACTIVE_QT_SESSIONS:
             bot.answer_callback_query(call.id, "Quick Trade already running!", show_alert=True)
             return True
@@ -3497,433 +3506,6 @@ def handle_quick_trade_callback(call) -> bool:
         return True
 
     return False
-
-
-# =========================================================
-# COPY TRADING FOR QUICK TRADE
-# =========================================================
-def is_copy_trading_enabled(cid: int) -> bool:
-    with COPY_LOCK:
-        cfg = COPY_SUBSCRIBERS.get(int(cid))
-        return bool(cfg and cfg.get("enabled"))
-
-
-def toggle_copy_trading(cid: int) -> bool:
-    target_cid = int(cid)
-    with COPY_LOCK:
-        cfg = COPY_SUBSCRIBERS.setdefault(target_cid, {"enabled": False, "stake": None, "risk_pct": 0.02})
-        cfg["enabled"] = not cfg["enabled"]
-        return cfg["enabled"]
-
-
-def set_copy_stake(cid: int, stake: float):
-    target_cid = int(cid)
-    with COPY_LOCK:
-        cfg = COPY_SUBSCRIBERS.setdefault(target_cid, {"enabled": True, "stake": None, "risk_pct": 0.02})
-        cfg["stake"] = float(stake)
-        cfg["enabled"] = True
-
-
-def _resolve_copy_stake(cid: int, balance: float) -> float:
-    target_cid = int(cid)
-    with COPY_LOCK:
-        cfg = COPY_SUBSCRIBERS.get(target_cid, {})
-        fixed = cfg.get("stake")
-        risk_pct = float(cfg.get("risk_pct", 0.02))
-
-    cur = get_user_currency(target_cid)
-    min_stake = 500.0 if cur == "NGN" else 1.0
-    if fixed is not None and float(fixed) > 0:
-        raw = float(fixed)
-    else:
-        raw = max(min_stake, float(balance) * risk_pct)
-
-    raw = min(raw, float(balance) * 0.25)
-    return round(raw, 0) if cur == "NGN" else round(raw, 2)
-
-
-def _execute_subscriber_copy_trade(sub_cid: int, pair: str, direction: str, duration_sec: int, leader_name: str = "Admin Quick Trade"):
-    target_cid = int(sub_cid)
-    client = get_active_client(target_cid)
-    if not client:
-        bot.send_message(
-            target_cid,
-            "⚠️ **Copy Trade Skipped:** Your IQ Option account is not connected. Use `/connect` or `/login`.",
-            parse_mode="Markdown",
-        )
-        return
-
-    bal = get_real_balance(cid=target_cid)
-    stake = _resolve_copy_stake(target_cid, bal)
-    if bal < stake or stake <= 0:
-        bot.send_message(
-            target_cid,
-            f"⚠️ **Copy Trade Skipped:** Insufficient balance (`{format_user_money(target_cid, bal)}`).",
-            parse_mode="Markdown",
-        )
-        return
-
-    payout_rate = float(get_payout(pair) or 0.85)
-    ok, order_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, stake, duration_sec, cid=target_cid)
-    if not ok or not order_id:
-        bot.send_message(
-            target_cid,
-            f"⚠️ **Copy Trade Rejected** on `{pair}`: {exec_msg}",
-            parse_mode="Markdown",
-        )
-        return
-
-    exp_lbl = _marathon_format_expiry(duration_sec)
-    live_msg = bot.send_message(
-        target_cid,
-        f"📡 **COPY TRADE EXECUTED**\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 **Source:** `{leader_name}`\n"
-        f"💱 **Pair:** {PAIR_EMOJI.get(pair, pair)} (`{direction}`)\n"
-        f"⏱ **Expiry:** `{exp_lbl}`\n"
-        f"💵 **Stake:** `{format_user_money(target_cid, stake)}`\n"
-        f"🆔 **Order ID:** `{order_id}`\n"
-        f"⏳ *Waiting for trade result...*",
-        parse_mode="Markdown",
-    )
-
-    status, pnl = qt_wait_scalp_result(order_id, duration_sec, stake, payout_rate, is_digital, cid=target_cid)
-    new_bal = get_real_balance(cid=target_cid)
-
-    if status == "WIN" and pnl > 0:
-        res_txt = f"✅ **WIN** `+{format_user_money(target_cid, pnl)}`"
-    elif status == "WIN" and pnl == 0:
-        res_txt = "⚖️ **TIE** (Stake returned)"
-    else:
-        res_txt = f"❌ **LOSS** `-{format_user_money(target_cid, stake)}`"
-
-    try:
-        bot.edit_message_text(
-            chat_id=target_cid,
-            message_id=live_msg.message_id,
-            text=(
-                f"📡 **COPY TRADE RESULT**\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"💱 **Pair:** {PAIR_EMOJI.get(pair, pair)} (`{direction}` | `{exp_lbl}`)\n"
-                f"💵 **Stake:** `{format_user_money(target_cid, stake)}`\n"
-                f"🏁 **Outcome:** {res_txt}\n"
-                f"💰 **Balance:** `{format_user_money(target_cid, new_bal)}`"
-            ),
-            parse_mode="Markdown",
-        )
-    except Exception:
-        pass
-
-
-def broadcast_quick_trade(leader_cid: int, pair: str, direction: str, duration_sec: int):
-    if int(leader_cid) != int(OWNER_ID):
-        return
-    with COPY_LOCK:
-        targets = [
-            cid for cid, cfg in COPY_SUBSCRIBERS.items()
-            if cfg.get("enabled") and int(cid) != int(leader_cid) and is_allowed(cid)
-        ]
-    for sub_cid in targets:
-        threading.Thread(
-            target=_execute_subscriber_copy_trade,
-            args=(sub_cid, pair, direction, int(duration_sec), "Admin Quick Trade"),
-            daemon=True,
-        ).start()
-
-
-def render_copy_trade_menu(cid: int, mid: int):
-    target_cid = int(cid)
-    enabled = is_copy_trading_enabled(target_cid)
-    client = get_active_client(target_cid)
-    bal = get_real_balance(cid=target_cid)
-    cur = get_user_currency(target_cid)
-    mode = get_user_mode(target_cid)
-
-    with COPY_LOCK:
-        cfg = COPY_SUBSCRIBERS.get(target_cid, {})
-        fixed_stake = cfg.get("stake")
-
-    stake_txt = (
-        format_user_money(target_cid, fixed_stake)
-        if fixed_stake
-        else f"Auto 2% ({format_user_money(target_cid, _resolve_copy_stake(target_cid, bal))})"
-    )
-
-    text = (
-        "📡 **COPY TRADING — QUICK TRADE MIRROR**\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🔌 **Account:** `{'Connected' if client else 'Not Logged In'}` (`{mode} {cur}`)\n"
-        f"💰 **Balance:** `{format_user_money(target_cid, bal)}`\n"
-        f"🟢 **Copy Status:** `{'ACTIVE (Auto-Copying)' if enabled else 'OFF'}`\n"
-        f"💵 **Copy Stake:** `{stake_txt}`\n\n"
-        "_When ON, Quick Trades executed by the owner automatically run on your connected account._"
-    )
-
-    mk = types.InlineKeyboardMarkup(row_width=1)
-    if not client:
-        mk.add(types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"))
-    mk.add(
-        types.InlineKeyboardButton(
-            "🔴 Turn OFF Copy Trade" if enabled else "🟢 Turn ON Copy Trade",
-            callback_data="copy_trade_toggle",
-        ),
-        types.InlineKeyboardButton("💵 Set Copy Stake", callback_data="copy_trade_set_stake"),
-        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-    )
-
-    try:
-        bot.edit_message_text(chat_id=target_cid, message_id=mid, text=text, parse_mode="Markdown", reply_markup=mk)
-    except Exception:
-        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
-
-
-def _copy_stake_step(message, menu_msg_id: int):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = int(message.chat.id)
-    raw = (message.text or "").replace("₦", "").replace("$", "").replace(",", "").strip()
-    try:
-        amt = float(raw)
-        if amt <= 0:
-            raise ValueError
-    except ValueError:
-        bot.send_message(cid, "⚠️ Invalid amount. Tap **💵 Set Copy Stake** again and enter a positive number.", parse_mode="Markdown")
-        return
-
-    set_copy_stake(cid, amt)
-    render_copy_trade_menu(cid, menu_msg_id)
-
-
-def handle_copy_trade_callback(call) -> bool:
-    data = call.data or ""
-    if data not in ("copy_trade_menu", "copy_trade_toggle", "copy_trade_set_stake"):
-        return False
-
-    cid = int(call.message.chat.id)
-    mid = call.message.message_id
-
-    if data == "copy_trade_menu":
-        bot.answer_callback_query(call.id)
-        render_copy_trade_menu(cid, mid)
-        return True
-
-    if data == "copy_trade_toggle":
-        if not get_active_client(cid):
-            bot.answer_callback_query(call.id, "Connect your IQ Option account first (/connect)!", show_alert=True)
-            return True
-        state = toggle_copy_trading(cid)
-        bot.answer_callback_query(call.id, "Copy Trading ON!" if state else "Copy Trading OFF.")
-        render_copy_trade_menu(cid, mid)
-        return True
-
-    if data == "copy_trade_set_stake":
-        if not get_active_client(cid):
-            bot.answer_callback_query(call.id, "Connect your IQ Option account first (/connect)!", show_alert=True)
-            return True
-        bot.answer_callback_query(call.id)
-        cur = get_user_currency(cid)
-        prompt = bot.send_message(
-            cid,
-            f"💵 Enter your fixed **Copy Trade Stake** in **{cur}** (e.g. `1400` or `2`):",
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(prompt, lambda msg: _copy_stake_step(msg, mid))
-        return True
-
-    return False
-
-
-def qt_open_scanner_screen(cid: int, mid: int, force_normal: bool = False, force_recovery: bool = False):
-    target_cid = int(cid)
-    scans = qt_scan_all_otc(60, cid=target_cid)
-    key = qt_stats_key(target_cid)
-    prev = QT_LAST_OUTCOME.get(key)
-
-    use_recovery = force_recovery or (not force_normal and prev and prev.get("status") == "LOSS")
-
-    if use_recovery:
-        lost_stake = prev.get("stake", qt_get_presets(target_cid)[0]) if prev else qt_get_presets(target_cid)[0]
-        rec_stake = qt_compute_recovery(lost_stake, cid=target_cid)
-        duration_sec = prev.get("duration", 30) if prev else 30
-        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
-
-        QT_RECOVERY[key] = {"active": True, "stake": rec_stake, "duration": duration_sec}
-        QT_STATE[target_cid] = {
-            "pair": None,
-            "duration": duration_sec,
-            "amount": rec_stake,
-            "is_recovery": True,
-        }
-
-        board = qt_render_scanner_board(target_cid, scans, is_recovery=True)
-        mk = types.InlineKeyboardMarkup(row_width=2)
-        mk.add(
-            *[
-                types.InlineKeyboardButton(
-                    f"🛡️ {s['pair']} ({s['score']}%)",
-                    callback_data=f"qt_rec_pair:{s['pair']}",
-                )
-                for s in scans
-            ]
-        )
-        mk.add(
-            types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_rec"),
-            types.InlineKeyboardButton("↩️ Normal Mode", callback_data="qt_rescan_norm"),
-        )
-        mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-
-        text = (
-            f"{board}\n"
-            f"💰 **Recovery Stake:** `{format_money(rec_stake, target_cid)}` | ⏱ **Expiry:** `{time_lbl}`\n"
-            f"🎯 *Tap an OTC pair — the bot will analyze & execute automatically!*"
-        )
-        try:
-            bot.edit_message_text(text, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
-        except Exception:
-            bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
-        return
-
-    QT_RECOVERY.pop(key, None)
-    QT_STATE[target_cid] = {"is_recovery": False}
-
-    board = qt_render_scanner_board(target_cid, scans, is_recovery=False)
-    mk = types.InlineKeyboardMarkup(row_width=2)
-    mk.add(
-        *[
-            types.InlineKeyboardButton(
-                f"⚡ {s['pair']} ({s['score']}%)",
-                callback_data=f"qt_pair:{s['pair']}",
-            )
-            for s in scans
-        ]
-    )
-    mk.add(
-        types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_norm"),
-        types.InlineKeyboardButton("🧹 Reset Stats", callback_data="qt_reset_stats"),
-    )
-    mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-
-    text = f"{board}\n👇 **Pick an OTC pair with a good setup:**"
-    try:
-        bot.edit_message_text(text, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
-    except Exception:
-        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
-
-
-def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery: bool = False):
-    target_cid = int(cid)
-    state = QT_STATE.get(target_cid)
-    if not state or "pair" not in state or "duration" not in state:
-        bot.send_message(target_cid, "⚠️ Quick Trade session expired. Tap /start.")
-        return
-
-    pair = state["pair"]
-    duration = state["duration"]
-    time_lbl = "30 Sec" if duration == 30 else "1 Min"
-    mode_tag = "🛡️ Smart Recovery" if is_recovery else "⚡ OTC Quick Trade"
-    snap = qt_scan_otc_pair(pair, duration, cid=target_cid)
-
-    analyzing_txt = (
-        f"🔍 **Analyzing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
-        f"• **Mode:** `{mode_tag}` (`{get_user_mode(target_cid)}`)\n"
-        f"• **Stake:** `{format_money(amount, target_cid)}`\n"
-        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | {snap['mom_badge']} | RSI(7): `{snap['rsi']}`\n"
-        f"⏳ *Locking momentum + EMA(5/13) + RSI(7) execution...*"
-    )
-    try:
-        bot.edit_message_text(analyzing_txt, target_cid, mid, parse_mode="Markdown")
-    except Exception:
-        sent = bot.send_message(target_cid, analyzing_txt, parse_mode="Markdown")
-        mid = sent.message_id
-
-    def _worker():
-        last_snap = qt_scan_otc_pair(pair, duration, cid=target_cid)
-        direction = last_snap["signal"]
-
-        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration, cid=target_cid)
-        if not ok:
-            bot.edit_message_text(
-                f"❌ **Trade Not Placed ({pair})**\n"
-                f"• **Reason:** `{exec_msg}`\n"
-                f"• {qt_format_stats_bar(target_cid)}",
-                target_cid,
-                mid,
-                parse_mode="Markdown",
-                reply_markup=qt_new_opportunity_markup(),
-            )
-            QT_STATE.pop(target_cid, None)
-            return
-
-        if target_cid == int(OWNER_ID):
-            broadcast_quick_trade(target_cid, pair, direction, duration)
-
-        dir_badge = "🟢 CALL ⬆️" if direction == "CALL" else "🔴 PUT ⬇️"
-        bot.edit_message_text(
-            f"🚀 **{mode_tag} — Trade Active**\n"
-            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
-            f"• **Direction:** {dir_badge} ({last_snap['mom_badge']})\n"
-            f"• **Expiry:** `{time_lbl}`\n"
-            f"• **Stake:** `{format_money(amount, target_cid)}`\n"
-            f"• **Order ID:** `{trade_id}`\n"
-            f"⏳ *Waiting for expiry result...*",
-            target_cid,
-            mid,
-            parse_mode="Markdown",
-        )
-
-        payout_rate = get_payout(pair)
-        status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital, cid=target_cid)
-        key = qt_stats_key(target_cid)
-
-        if status == "WIN":
-            qt_record_stat(target_cid, "WIN", pnl)
-            QT_LAST_OUTCOME[key] = {"status": "WIN", "stake": amount, "duration": duration}
-            QT_RECOVERY.pop(key, None)
-            res_line = f"🏆 **Result:** `WIN` (`+{format_money(pnl, target_cid)}`)"
-        else:
-            qt_record_stat(target_cid, "LOSS", amount)
-            QT_LAST_OUTCOME[key] = {"status": "LOSS", "stake": amount, "duration": duration}
-            res_line = f"📉 **Result:** `LOSS` (`-{format_money(amount, target_cid)}`)"
-
-        bot.edit_message_text(
-            f"📊 **OTC Quick Trade Result**\n"
-            f"• **Mode:** `{mode_tag}` (`{get_user_mode(target_cid)}`)\n"
-            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
-            f"• **Direction:** {dir_badge}\n"
-            f"• **Expiry:** `{time_lbl}`\n"
-            f"• **Stake:** `{format_money(amount, target_cid)}`\n"
-            f"• **Order ID:** `{trade_id}`\n"
-            f"• {res_line}\n"
-            f"• {qt_format_stats_bar(target_cid)}",
-            target_cid,
-            mid,
-            parse_mode="Markdown",
-            reply_markup=qt_new_opportunity_markup(),
-        )
-        QT_STATE.pop(target_cid, None)
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-
-def qt_custom_amount_step(m):
-    if not is_allowed(m.from_user.id):
-        return
-    cid = int(m.chat.id)
-    raw = (m.text or "").strip().replace(",", "").replace("₦", "").replace("$", "")
-    try:
-        amt = float(raw)
-        if amt <= 0:
-            raise ValueError
-    except ValueError:
-        retry = bot.send_message(
-            cid,
-            f"⚠️ Enter a valid positive amount in **{get_user_currency(cid)}** (e.g. `{int(qt_get_presets(cid)[0])}`):",
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(retry, qt_custom_amount_step)
-        return
-    msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
-    qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
 
 
 # =========================================================
