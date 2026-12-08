@@ -4363,6 +4363,182 @@ def cmd_ready(m):
     send_photo_to_channel_sync(READY_PHOTO, get_ready_text())
     bot.reply_to(m, "✅ Ready checklist posted to channel.")
 
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data)
+    and (
+        call.data in ("qt_start", "qt_reset_stats", "qt_home")
+        or call.data.startswith("qt_exec|")
+    )
+)
+def handle_qt_callbacks(call):
+    cid = call.from_user.id
+    chat_id = call.message.chat.id
+    message_id = call.message.message_id
+    data = call.data
+
+    # Always acknowledge the callback promptly so Telegram clears the loading spinner
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+
+    # 1. Scan for fresh 1m OTC opportunities & display one-tap CALL/PUT buttons
+    if data == "qt_start":
+        try:
+            bot.edit_message_text(
+                "📡 **Scanning OTC pairs for 1m edge, momentum & volume...**",
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+        scans = qt_scan_all_otc(duration_sec=60, cid=cid)
+        s_key = qt_stats_key(cid)
+        has_recovery = bool(QT_RECOVERY.get(s_key))
+        board_text = qt_render_scanner_board(cid, scans, is_recovery=has_recovery)
+
+        if scans:
+            top = scans[0]
+            markup = qt_build_trade_markup(
+                pair=top["pair"],
+                direction=top["signal"],
+                cid=cid,
+                duration_sec=60,
+            )
+        else:
+            markup = qt_new_opportunity_markup()
+
+        try:
+            bot.edit_message_text(
+                board_text,
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+                reply_markup=markup,
+            )
+        except Exception:
+            bot.send_message(
+                chat_id,
+                board_text,
+                parse_mode="Markdown",
+                reply_markup=markup,
+            )
+        return
+
+    # 2. Reset Quick Trade session stats & recovery stake for current user/mode
+    if data == "qt_reset_stats":
+        s_key = qt_stats_key(cid)
+        QT_SESSION_STATS[s_key] = {"wins": 0, "losses": 0, "net": 0.0}
+        QT_RECOVERY.pop(s_key, None)
+        QT_LAST_OUTCOME.pop(s_key, None)
+
+        reset_text = (
+            f"🧹 **Quick Trade Stats Reset**\n"
+            f"{qt_format_stats_bar(cid)}"
+        )
+        try:
+            bot.edit_message_text(
+                reset_text,
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+        except Exception:
+            bot.send_message(
+                chat_id,
+                reset_text,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+        return
+
+    # 3. Return to your main menu (adjust to your existing main menu helper if needed)
+    if data == "qt_home":
+        try:
+            bot.edit_message_text(
+                "🏠 **Main Menu** — Tap **New Opportunity** to launch the 1m OTC scanner.",
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+        except Exception:
+            pass
+        return
+
+    # 4. Execute one-tap Quick Trade: qt_exec|<pair>|<direction>|<amount>|<duration_sec>
+    if data.startswith("qt_exec|"):
+        parts = data.split("|")
+        if len(parts) < 5:
+            return
+
+        _, pair, direction, amt_raw, dur_raw = parts[:5]
+        try:
+            amount = float(amt_raw)
+            duration_sec = int(float(dur_raw))
+        except ValueError:
+            return
+
+        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(
+            pair=pair,
+            direction=direction,
+            amount=amount,
+            duration_sec=duration_sec,
+            cid=cid,
+        )
+
+        pair_lbl = PAIR_EMOJI.get(pair, pair)
+        if not ok or not trade_id:
+            fail_text = (
+                f"⚠️ **Trade Failed — {pair_lbl} ({direction})**\n"
+                f"Reason: `{exec_msg}`\n"
+                f"{qt_format_stats_bar(cid)}"
+            )
+            try:
+                bot.edit_message_text(
+                    fail_text,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    parse_mode="Markdown",
+                    reply_markup=qt_new_opportunity_markup(),
+                )
+            except Exception:
+                pass
+            return
+
+        payout_rate = float(get_payout(pair) or 0.8)
+        pending_text = (
+            f"⚡ **Trade Active — {pair_lbl} ({direction})**\n"
+            f"Stake: `{format_money(amount, cid)}` • Expiry: `{duration_sec}s`\n"
+            f"Status: `{exec_msg}`\n"
+            f"⏳ *Waiting for expiry & result...*"
+        )
+        try:
+            bot.edit_message_text(
+                pending_text,
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+        qt_track_trade_live(
+            bot_instance=bot,
+            chat_id=chat_id,
+            message_id=message_id,
+            trade_id=trade_id,
+            pair=pair,
+            direction=direction,
+            stake=amount,
+            duration_sec=duration_sec,
+            payout_rate=payout_rate,
+            is_digital=is_digital,
+            cid=cid,
+        )
 
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(c):
