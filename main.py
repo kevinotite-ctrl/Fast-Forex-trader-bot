@@ -2418,37 +2418,6 @@ def qt_scan_all_otc(duration_sec: int = 60, cid: int = OWNER_ID):
     return ready
 
 
-def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
-    mode_lbl = get_user_mode(cid)
-    header = (
-        f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({mode_lbl})**\n"
-        if is_recovery
-        else f"📡 **PRO LIVE SCANNER • HIGH CONFIDENCE ({mode_lbl})**\n"
-    )
-    lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
-    for s in scans:
-        bar = qt_build_bar(s["score"])
-        badge = "🟢 CALL" if s["signal"] == "CALL" else "🔴 PUT"
-        name = PAIR_EMOJI.get(s["pair"], s["pair"])
-        tag_lbl = f" • `{s['tag']}`" if s.get("tag") else ""
-        lines.append(
-            f"{s['zone_emoji']} **{name}** • {badge}{tag_lbl} • `{s['payout']}%`\n"
-            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | RSI(7): `{s['rsi']}`"
-        )
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-    return "\n".join(lines)
-
-
-def qt_new_opportunity_markup():
-    mk = types.InlineKeyboardMarkup(row_width=1)
-    mk.add(
-        types.InlineKeyboardButton("🔄 New Opportunity", callback_data="qt_scan"),
-        types.InlineKeyboardButton("🧹 Reset QT Stats", callback_data="qt_reset_stats"),
-        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-    )
-    return mk
-
-
 def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int, cid: int = OWNER_ID):
     target_cid = int(cid)
     pair = pair.strip().upper()
