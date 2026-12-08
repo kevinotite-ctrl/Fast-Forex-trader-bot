@@ -2078,12 +2078,14 @@ QT_STATE = {}
 QT_LAST_OUTCOME = {}
 QT_RECOVERY = {}
 QT_SESSION_STATS = {}
+QT_PAIR_COOLDOWN = {}
 
 QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
 QT_PRESETS_USD = [1, 2, 5, 10]
 QT_RECOVERY_MULT = 2.1
 QT_MAX_RECOVERY_NGN = 25000.0
 QT_MAX_RECOVERY_USD = 25.0
+QT_SCAN_COOLDOWN_SEC = 120
 
 
 def qt_is_otc(pair: str) -> bool:
@@ -2150,10 +2152,24 @@ def qt_build_bar(score: int) -> str:
     return ("🟩" * filled) + ("⬜" * (8 - filled))
 
 
+def _qt_calc_atr(highs, lows, closes, period: int = 14):
+    if len(closes) <= period:
+        return None
+    trs = []
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+    return sum(trs[-period:]) / period
+
+
 def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> dict:
     pair = pair.strip().upper()
     payout_pct = int(round(get_payout(pair) * 100))
-    candle_size = 30 if duration_sec == 30 else 60
+    candle_size = 60 if duration_sec >= 60 else 30
 
     df = None
     client = get_active_client(cid) or get_active_client(OWNER_ID)
@@ -2161,37 +2177,98 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> 
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
-                raw = client.get_candles(pair, candle_size, 40, time.time())
-            if raw and len(raw) >= 15:
+                raw = client.get_candles(pair, candle_size, 45, time.time())
+            if raw and len(raw) >= 25:
                 df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
         except Exception:
             df = None
 
-    if df is None or len(df) < 15:
-        fallback_dir = "CALL" if (int(time.time()) % 2 == 0) else "PUT"
+    if df is None or len(df) < 25:
         return {
             "pair": pair,
-            "signal": fallback_dir,
+            "signal": "NO_SIGNAL",
             "rsi": 50.0,
             "mom_pct": 0.0,
-            "mom_badge": "🐢 Flat",
-            "zone_emoji": "🟢" if fallback_dir == "CALL" else "🔴",
-            "zone_label": "Impulse Feed",
-            "score": 65,
+            "mom_badge": "⏸️ No Data",
+            "vol_ratio": 0.0,
+            "vol_badge": "Vol --",
+            "zone_emoji": "⚪",
+            "zone_label": "Insufficient Candles",
+            "reasons": ["Candle feed unavailable"],
+            "score": 0,
             "payout": payout_pct,
         }
 
-    close = df["close"].astype(float)
-    open_ = df["open"].astype(float)
+    closed_df = df.iloc[:-1].copy()
+    if len(closed_df) < 22:
+        return {
+            "pair": pair,
+            "signal": "NO_SIGNAL",
+            "rsi": 50.0,
+            "mom_pct": 0.0,
+            "mom_badge": "⏸️ Wait",
+            "vol_ratio": 0.0,
+            "vol_badge": "Vol --",
+            "zone_emoji": "⚪",
+            "zone_label": "Waiting for Closed Bars",
+            "reasons": [],
+            "score": 0,
+            "payout": payout_pct,
+        }
 
-    ema5 = float(close.ewm(5, adjust=False).mean().iloc[-1])
-    ema13 = float(close.ewm(13, adjust=False).mean().iloc[-1])
-    r7 = float(calc_rsi(close, 7).iloc[-1])
+    opens = [float(x) for x in closed_df["open"]]
+    highs = [float(x) for x in closed_df["max"]]
+    lows = [float(x) for x in closed_df["min"]]
+    closes = [float(x) for x in closed_df["close"]]
+    volumes = [float(x) for x in closed_df["volume"]] if "volume" in closed_df.columns else [0.0] * len(closes)
 
-    c_now = float(close.iloc[-1])
-    o_now = float(open_.iloc[-1])
-    c_prev = float(close.iloc[-2])
-    c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
+    c_now = closes[-1]
+    o_now = opens[-1]
+    h_now = highs[-1]
+    l_now = lows[-1]
+    c_prev = closes[-2]
+    c_3bar = closes[-4] if len(closes) >= 4 else c_prev
+
+    bar_range = max(h_now - l_now, 1e-10)
+    body = abs(c_now - o_now)
+    upper_wick = h_now - max(o_now, c_now)
+    lower_wick = min(o_now, c_now) - l_now
+
+    atr = _qt_calc_atr(highs, lows, closes, period=14)
+    if atr is None or atr <= 0 or bar_range < atr * 0.35:
+        return {
+            "pair": pair,
+            "signal": "NO_SIGNAL",
+            "rsi": 50.0,
+            "mom_pct": 0.0,
+            "mom_badge": "💤 Flat/Low ATR",
+            "vol_ratio": 0.0,
+            "vol_badge": "Vol Low",
+            "zone_emoji": "⚪",
+            "zone_label": "Low Volatility Filter",
+            "reasons": ["Flat candle below ATR threshold"],
+            "score": 25,
+            "payout": payout_pct,
+        }
+
+    close_series = pd.Series(closes, dtype=float)
+    ema5 = float(close_series.ewm(5, adjust=False).mean().iloc[-1])
+    ema13 = float(close_series.ewm(13, adjust=False).mean().iloc[-1])
+    rsi_series = calc_rsi(close_series, 7)
+    r7 = float(rsi_series.iloc[-1])
+    r7_prev = float(rsi_series.iloc[-2])
+
+    vol_baseline = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
+    vol_avg = (sum(vol_baseline) / len(vol_baseline)) if vol_baseline else 0.0
+    vol_now = volumes[-1]
+    vol_ratio = (vol_now / vol_avg) if vol_avg > 0 else 1.0
+
+    if vol_ratio >= 1.35:
+        vol_badge = f"🔊 {vol_ratio:.2f}x"
+    elif vol_ratio >= 1.05:
+        vol_badge = f"📊 {vol_ratio:.2f}x"
+    else:
+        vol_badge = f"🔇 {vol_ratio:.2f}x"
 
     mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
     if mom_pct >= 0.03:
@@ -2201,44 +2278,95 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> 
     else:
         mom_badge = f"🐢 {mom_pct:+.2f}%"
 
+    swing_high = max(highs[-16:-1]) if len(highs) >= 16 else max(highs[:-1])
+    swing_low = min(lows[-16:-1]) if len(lows) >= 16 else min(lows[:-1])
+    roll_mid = sum(closes[-20:]) / min(len(closes), 20)
+
+    is_bull = c_now > o_now
+    is_bear = c_now < o_now
+    body_ratio = body / bar_range
+
     call_pts = 0
     put_pts = 0
+    call_reasons = []
+    put_reasons = []
 
-    if ema5 >= ema13:
+    if ema5 > ema13 and mom_pct > 0.01:
+        call_pts += 2
+        call_reasons.append("EMA5>13 & +mom")
+    elif ema5 < ema13 and mom_pct < -0.01:
+        put_pts += 2
+        put_reasons.append("EMA5<13 & -mom")
+
+    if is_bull and c_now >= c_prev and body_ratio >= 0.50:
         call_pts += 1
-    else:
+        call_reasons.append("Strong bull body")
+    elif is_bear and c_now <= c_prev and body_ratio >= 0.50:
         put_pts += 1
+        put_reasons.append("Strong bear body")
 
-    if c_now >= o_now and c_now >= c_prev:
+    if r7_prev < 28 and r7 > r7_prev and is_bull:
+        call_pts += 2
+        call_reasons.append(f"RSI7 hook up ({r7_prev:.0f}->{r7:.0f})")
+    elif r7 < 35 and is_bull and lower_wick >= body * 1.15:
+        call_pts += 2
+        call_reasons.append("Lower wick rejection")
+
+    if r7_prev > 72 and r7 < r7_prev and is_bear:
+        put_pts += 2
+        put_reasons.append(f"RSI7 hook down ({r7_prev:.0f}->{r7:.0f})")
+    elif r7 > 65 and is_bear and upper_wick >= body * 1.15:
+        put_pts += 2
+        put_reasons.append("Upper wick rejection")
+
+    if l_now <= swing_low or (c_now < roll_mid and r7 < 35):
         call_pts += 1
-    elif c_now < o_now and c_now < c_prev:
+        call_reasons.append("Swing low edge")
+    if h_now >= swing_high or (c_now > roll_mid and r7 > 65):
         put_pts += 1
-    else:
-        if c_now >= c_prev:
-            call_pts += 1
-        else:
-            put_pts += 1
+        put_reasons.append("Swing high edge")
 
-    if mom_pct > 0.005:
-        call_pts += 1
-    elif mom_pct < -0.005:
-        put_pts += 1
-    else:
-        if r7 < 50.0:
-            call_pts += 1
-        else:
-            put_pts += 1
+    has_vol_spike = vol_ratio >= 1.30
+    if has_vol_spike:
+        if call_pts > put_pts and is_bull:
+            call_pts += 2
+            call_reasons.append(f"Vol spike {vol_ratio:.2f}x")
+        elif put_pts > call_pts and is_bear:
+            put_pts += 2
+            put_reasons.append(f"Vol spike {vol_ratio:.2f}x")
+    elif vol_ratio < 0.75:
+        call_pts -= 1
+        put_pts -= 1
 
-    if call_pts > put_pts:
+    if call_pts >= 3 and call_pts >= put_pts + 2:
         signal = "CALL"
-    elif put_pts > call_pts:
+        pts = call_pts
+        reasons = call_reasons
+        zone_label = "Bullish Edge" if c_now <= roll_mid else "Bullish Momentum"
+    elif put_pts >= 3 and put_pts >= call_pts + 2:
         signal = "PUT"
+        pts = put_pts
+        reasons = put_reasons
+        zone_label = "Bearish Edge" if c_now >= roll_mid else "Bearish Momentum"
     else:
-        signal = "CALL" if (mom_pct >= 0 and r7 <= 65) else "PUT"
+        return {
+            "pair": pair,
+            "signal": "NO_SIGNAL",
+            "rsi": round(r7, 1),
+            "mom_pct": round(mom_pct, 3),
+            "mom_badge": mom_badge,
+            "vol_ratio": round(vol_ratio, 2),
+            "vol_badge": vol_badge,
+            "zone_emoji": "⚪",
+            "zone_label": "Chop / Low Edge",
+            "reasons": ["No high-conviction edge"],
+            "score": max(30, min(64, 40 + max(call_pts, put_pts) * 6)),
+            "payout": payout_pct,
+        }
 
-    mom_strength = min(20, int(abs(mom_pct) * 250))
-    ema_spread = min(10, int((abs(ema5 - ema13) / max(ema13, 1e-10)) * 5000))
-    score = max(55, min(97, 58 + (call_pts if signal == "CALL" else put_pts) * 7 + mom_strength + ema_spread))
+    mom_strength = min(15, int(abs(mom_pct) * 200))
+    vol_bonus = min(12, int(max(0.0, vol_ratio - 1.0) * 15))
+    score = max(65, min(97, 55 + pts * 6 + mom_strength + vol_bonus))
 
     return {
         "pair": pair,
@@ -2246,17 +2374,50 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> 
         "rsi": round(r7, 1),
         "mom_pct": round(mom_pct, 3),
         "mom_badge": mom_badge,
+        "vol_ratio": round(vol_ratio, 2),
+        "vol_badge": vol_badge,
         "zone_emoji": "🟢" if signal == "CALL" else "🔴",
-        "zone_label": "EMA5 > EMA13" if ema5 >= ema13 else "EMA5 < EMA13",
+        "zone_label": zone_label,
+        "reasons": reasons,
         "score": score,
         "payout": payout_pct,
     }
 
 
-def qt_scan_all_otc(duration_sec: int = 60, cid: int = OWNER_ID):
-    scans = [qt_scan_otc_pair(p, duration_sec, cid=cid) for p in qt_get_otc_pool()]
-    scans.sort(key=lambda x: x["score"], reverse=True)
-    return scans
+def qt_scan_all_otc(duration_sec: int = 60, cid: int = OWNER_ID, min_payout: int = 75, max_workers: int = 6):
+    now = time.time()
+    pool = qt_get_otc_pool()
+    eligible = []
+
+    for p in pool:
+        if now - QT_PAIR_COOLDOWN.get(p, 0.0) < QT_SCAN_COOLDOWN_SEC:
+            continue
+        payout_pct = int(round(get_payout(p) * 100))
+        if payout_pct < min_payout:
+            continue
+        eligible.append(p)
+
+    if not eligible:
+        eligible = pool
+
+    results = []
+    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(eligible)))) as executor:
+        future_map = {
+            executor.submit(qt_scan_otc_pair, p, duration_sec, cid): p
+            for p in eligible
+        }
+        for fut in as_completed(future_map):
+            p = future_map[fut]
+            try:
+                scan = fut.result()
+                if scan and scan.get("signal") in ("CALL", "PUT"):
+                    QT_PAIR_COOLDOWN[p] = now
+                    results.append(scan)
+            except Exception:
+                continue
+
+    results.sort(key=lambda x: (x["score"], x["vol_ratio"]), reverse=True)
+    return results
 
 
 def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
@@ -2264,19 +2425,60 @@ def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
     header = (
         f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({mode_lbl})**\n"
         if is_recovery
-        else f"📡 **PRO LIVE SCANNER • OTC MOMENTUM ({mode_lbl})**\n"
+        else f"📡 **PRO LIVE SCANNER • 1M EDGE & VOLUME ({mode_lbl})**\n"
     )
     lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
-    for s in scans:
+
+    active_scans = [s for s in (scans or []) if s.get("signal") in ("CALL", "PUT")]
+    if not active_scans:
+        lines.append("⏳ No clean 1m setups right now (filtered out low volume/chop). Tap **New Opportunity** shortly.")
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+        return "\n".join(lines)
+
+    for s in active_scans:
         bar = qt_build_bar(s["score"])
         badge = "🟢 CALL" if s["signal"] == "CALL" else "🔴 PUT"
         name = PAIR_EMOJI.get(s["pair"], s["pair"])
+        why_txt = ", ".join(s.get("reasons", [])[:2])
         lines.append(
             f"{s['zone_emoji']} **{name}** • {badge} • `{s['payout']}%`\n"
-            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | RSI(7): `{s['rsi']}`"
+            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | {s['vol_badge']} | RSI(7): `{s['rsi']}`\n"
+            f"└ *Edge:* {why_txt}"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
+
+
+def qt_build_trade_markup(pair: str, direction: str, cid: int = None, duration_sec: int = 60):
+    pair = pair.strip().upper()
+    direction = direction.strip().upper()
+    presets = qt_get_presets(cid)
+    mk = types.InlineKeyboardMarkup(row_width=2)
+
+    stake_buttons = []
+    for amt in presets:
+        stake_buttons.append(
+            types.InlineKeyboardButton(
+                f"⚡ {direction} {format_money(amt, cid)}",
+                callback_data=f"qt_exec|{pair}|{direction}|{amt}|{duration_sec}",
+            )
+        )
+    mk.add(*stake_buttons)
+
+    rec = QT_RECOVERY.get(qt_stats_key(cid))
+    if rec and float(rec) > 0:
+        mk.add(
+            types.InlineKeyboardButton(
+                f"🛡️ Recovery {direction} {format_money(rec, cid)}",
+                callback_data=f"qt_exec|{pair}|{direction}|{rec}|{duration_sec}",
+            )
+        )
+
+    mk.add(
+        types.InlineKeyboardButton("🔄 Rescan", callback_data="qt_start"),
+        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+    )
+    return mk
 
 
 def qt_new_opportunity_markup():
@@ -2300,22 +2502,23 @@ def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec:
 
     bal_mode = get_user_mode(target_cid)
     iq_dir = "call" if str(direction).upper() == "CALL" else "put"
+    exp_min = 1 if int(duration_sec) <= 60 else max(1, int(round(int(duration_sec) / 60)))
 
-    if duration_sec == 30 and hasattr(client, "buy_digital_spot"):
+    if hasattr(client, "buy_digital_spot"):
         try:
             with IQ_LOCK:
                 logging.disable(logging.CRITICAL)
                 client.change_balance(bal_mode)
-                order_id = client.buy_digital_spot(pair, float(amount), iq_dir, 1)
-            if order_id and str(order_id).lower() != "error":
+                order_id = client.buy_digital_spot(pair, float(amount), iq_dir, exp_min)
+            if order_id and str(order_id).lower() != "error" and order_id is not False:
                 if target_cid == int(OWNER_ID):
                     STATS["daily_trades"] += 1
                 acc_lbl = get_active_email(target_cid) or bal_mode
-                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount, target_cid)} (30s) on {acc_lbl}"
+                return True, order_id, True, f"Placed {iq_dir.upper()} {format_money(amount, target_cid)} ({duration_sec}s Digital) on {acc_lbl}"
         except Exception:
             pass
 
-    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=60, cid=target_cid)
+    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=max(60, int(duration_sec)), cid=target_cid)
     return ok, trade_id, False, msg
 
 
@@ -2377,6 +2580,50 @@ def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate:
 
     return "LOSS", -abs(float(stake))
 
+
+def qt_track_trade_live(bot_instance, chat_id: int, message_id: int, trade_id, pair: str, direction: str, stake: float, duration_sec: int, payout_rate: float, is_digital: bool, cid: int):
+    def _worker():
+        status, pnl = qt_wait_scalp_result(
+            trade_id=trade_id,
+            duration_sec=duration_sec,
+            stake=stake,
+            payout_rate=payout_rate,
+            is_digital=is_digital,
+            cid=cid,
+        )
+        s_key = qt_stats_key(cid)
+        QT_LAST_OUTCOME[s_key] = {"pair": pair, "direction": direction, "status": status, "pnl": pnl}
+
+        if status == "WIN":
+            qt_record_stat(cid, "WIN", abs(pnl))
+            QT_RECOVERY.pop(s_key, None)
+            outcome_txt = f"🏆 **WIN** (`+{format_money(abs(pnl), cid)}`)"
+        else:
+            qt_record_stat(cid, "LOSS", abs(stake))
+            next_rec = qt_compute_recovery(abs(stake), cid=cid)
+            QT_RECOVERY[s_key] = next_rec
+            outcome_txt = (
+                f"💥 **LOSS** (`-{format_money(abs(stake), cid)}`)\n"
+                f"🛡️ **Next Recovery Stake:** `{format_money(next_rec, cid)}`"
+            )
+
+        text = (
+            f"⚡ **Quick Trade Closed — {PAIR_EMOJI.get(pair, pair)} ({direction})**\n"
+            f"{outcome_txt}\n"
+            f"{qt_format_stats_bar(cid)}"
+        )
+        try:
+            bot_instance.edit_message_text(
+                text,
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 # =========================================================
 # COPY TRADING FOR QUICK TRADE
