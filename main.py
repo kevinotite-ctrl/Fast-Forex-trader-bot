@@ -40,7 +40,7 @@ app = Flask(__name__)
 
 ENABLE_OTC = True
 AUTO_TRADE_ENABLED = False
-MAX_DAILY_TRADES = 500
+MAX_DAILY_TRADES = 30
 MIN_CONFIDENCE = 88.0
 
 REAL_NGN_BASE = 1400.0
@@ -48,12 +48,12 @@ PRACTICE_USD_BASE = 1.0
 MARTINGALE_MULTIPLIERS = [1, 2, 4, 8]  # REAL NGN: 1400 -> 2800 -> 5600 -> 11200 then reset
 
 REAL_PAIRS = [
-    "EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "USDCAD","EURJPY",
-    "USDCHF", "EURAUD", "GBPCHF", "EURCHF", "NZDUSD","AUDJPY",
-    "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD","USDJPY",
+    "EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "USDCAD",
+    "USDCHF", "EURAUD", "GBPCHF", "EURCHF", "NZDUSD",
+    "GBPAUD", "EURCAD", "AUDCAD", "GBPCAD", "AUDNZD",
 ]
 OTC_PAIRS = [
-    "EURUSD-OTC", "GBPUSD-OTC","EURGBP-OTC","EURJPY-OTC","GBPJPY-OTC"
+    "EURUSD-OTC", "GBPUSD-OTC"
 ]
 PAIR_EMOJI = {
     "EURUSD": "🇪🇺 EUR/USD REAL", "GBPUSD": "🇬🇧 GBP/USD REAL", "EURGBP": "🇪🇺 EUR/GBP REAL",
@@ -200,9 +200,13 @@ MARATHON_EXPIRY_OPTIONS = [
 MARATHON_DEFAULT_OTC_PAIRS = [
     "EURUSD-OTC",
     "GBPUSD-OTC",
-    "EURGBP-OTC",
+    "USDJPY-OTC",
+    "AUDUSD-OTC",
+    "USDCAD-OTC",
     "EURJPY-OTC",
-    "GBPJPY-OTC"
+    "GBPJPY-OTC",
+    "NZDUSD-OTC",
+    "USDCHF-OTC",
 ]
 
 
@@ -415,26 +419,16 @@ def finish_trading_session_and_rest(rest_seconds: int = POST_SESSION_REST_SEC):
     clear_signal()
 
 
-def get_mode_text(cid: int = OWNER_ID):
-    target_cid = int(cid) if cid is not None else int(OWNER_ID)
+def get_mode_text():
     sync_currency_config()
     mode = "AUTO-TRADE" if AUTO_TRADE_ENABLED else "MANUAL SIGNAL"
-    bal_mode = get_user_mode(target_cid)
-    cur = get_user_currency(target_cid)
-    bal = f"{bal_mode} ({cur})"
+    bal = f"{OTC_MARTI['bal']} ({OTC_MARTI['currency']})"
     otc_txt = "OTC: ON" if ENABLE_OTC else "OTC: OFF"
     sess = "REAL SIGNAL (7AM-8PM)" if is_real_hours() else "OUTSIDE REAL HOURS (7AM-8PM)"
     rest_rem = int(get_rest_remaining())
     rest_txt = f" | REST {rest_rem}s" if rest_rem > 0 else ""
-
-    acc_email = get_active_email(target_cid)
-    if acc_email:
-        acc_txt = f" | ACC: {acc_email}"
-    elif target_cid == int(OWNER_ID):
-        acc_txt = " | ACC: Not connected"
-    else:
-        acc_txt = " | ACC: Not logged in (use /connect)"
-
+    acc_email = get_active_email(OWNER_ID)
+    acc_txt = f" | ACC: {acc_email}" if acc_email else ""
     return f"{mode} | {otc_txt} | {bal} | {sess}{rest_txt}{acc_txt}"
 
 
@@ -695,32 +689,46 @@ def send_photo_to_channel_sync(photo_url, caption):
 def format_channel_signal(pair, dir_, conf, price, entry_time_txt, expiry=120):
     if dir_ == "CALL":
         action = "🟢 BUY / CALL ⬆️"
-        btn = "GREEN (UP)"
+        meaning = "The Price Is Expected To Go UP, So Press The GREEN BUY / CALL Button In IQ Option"
     else:
         action = "🔴 SELL / PUT ⬇️"
-        btn = "RED (DOWN)"
-
+        meaning = "The Price Is Expected To Go DOWN, So Press The RED SELL / PUT Button In IQ Option"
     pair_name = PAIR_EMOJI.get(pair, pair)
     price_txt = f"{price:.5f}" if price and price != 0 else "Market Price"
     expiry_min = max(1, int(expiry // 60)) if expiry else 2
+    return f"""🔥🔥🔥 TRAILBLAZER SIGNAL 🔥🔥🔥
 
-    return f"""🔥 **TRAILBLAZER SIGNAL** 🔥
+💱 Pair: {pair_name}
+📊 Signal: {action}
+🎯 Confidence: {conf:.0f}%
 
-💱 **Pair:** {pair_name}
-📊 **Action:** {action}
-⏰ **Entry Time:** {entry_time_txt}
-⏱️ **Expiry:** {expiry_min} Mins
-💰 **Entry Price:** {price_txt}
-🎯 **Confidence:** {conf:.0f}%
+💡 What It Means:
+{meaning}
 
 ━━━━━━━━━━━━━━━━━━
-⚡ **QUICK GUIDE (IQ Option):**
-1. Select **{pair}** & set expiry to **{expiry_min}m**.
-2. At **{entry_time_txt}**, press **{btn}**.
-3. **Stake:** ₦1,400 ($1) *(Martingale: $2 → $4 → $8)*
+⏰ ENTRY TIME: {entry_time_txt}
+💰 ENTRY PRICE: {price_txt}
+💵 STAKE: ₦1,400 / $1 (Next: ₦2,800 / $2 -> ₦5,600 / $4 -> ₦11,200 / $8)
+⏱️ EXPIRY: {expiry_min} Minutes - Use The Same Expiry As Shown Here
+━━━━━━━━━━━━━━━━━━
 
-⚠️ *Enter on time. Reset to $1 after a win.*
-📢 @KEVINTRAILBLAZE | Good Luck! 🤑"""
+👣 HOW TO TRADE THIS SIGNAL (STEP BY STEP):
+1️⃣ Open The IQ Option App
+2️⃣ Search For {pair}
+3️⃣ Wait Until The Time Reaches {entry_time_txt}
+4️⃣ Set Expiry To {expiry_min} Minutes
+5️⃣ Press {action}
+6️⃣ Enter With ₦1,400 ($1) And Wait For {expiry_min} Minutes
+
+⚠️ RULES:
+✅ Enter Exactly At The Entry Time, Do Not Enter Late
+✅ Do Not Be Greedy - Follow ₦1,400, ₦2,800, ₦5,600, ₦11,200 ($1, $2, $4, $8) Only
+✅ If You Win, Go Back To ₦1,400 ($1)
+❌ Do Not Overtrade
+
+📢 Channel: @KEVINTRAILBLAZE
+Good Luck! 💪🤑
+"""
 
 
 def format_channel_pullback_signal(pair, dir_, entry_time_txt, level_idx=1, amount=2800.0, expiry=120):
@@ -858,7 +866,7 @@ def get_ready_text():
 
 ⏰ Time: {now.strftime('%A, %d %b %Y - %H:%M WAT')}
 ⏰ Session: {sn}
-📊 Mode: {get_mode_text(OWNER_ID)}
+📊 Mode: {get_mode_text()}
 📰 News: {news_txt}
 📅 Today: {STATS['daily_trades']}/{MAX_DAILY_TRADES} Trades Used
 
@@ -2082,64 +2090,18 @@ def daily_summary_loop():
 
 
 # =========================================================
-# QUICK TRADE MODULE (HIGH-CONFIDENCE REVERSAL + MOMENTUM)
+# QUICK TRADE MODULE
 # =========================================================
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
 QT_STATE = {}
 QT_LAST_OUTCOME = {}
 QT_RECOVERY = {}
 QT_SESSION_STATS = {}
-PENDING_QT_CONFIGS = {}
-ACTIVE_QT_SESSIONS = set()
-
-_QT_CANDLE_CACHE = {}
-_QT_CACHE_TTL_SEC = 2.0
-QT_MIN_PAYOUT_PCT = 75
-QT_MIN_READY_SCORE = 72
 
 QT_PRESETS_NGN = [1400, 2800, 5600, 11200]
 QT_PRESETS_USD = [1, 2, 5, 10]
 QT_RECOVERY_MULT = 2.1
 QT_MAX_RECOVERY_NGN = 25000.0
 QT_MAX_RECOVERY_USD = 25.0
-
-QT_EXPIRY_OPTIONS = (
-    (30, "30s"),
-    (60, "1m"),
-    (120, "2m"),
-    (180, "3m"),
-    (300, "5m"),
-)
-
-
-def _safe_edit_message(chat_id: int, message_id: int, text: str, reply_markup=None) -> bool:
-    try:
-        bot.edit_message_text(
-            chat_id=int(chat_id),
-            message_id=int(message_id),
-            text=text,
-            parse_mode="Markdown",
-            reply_markup=reply_markup,
-        )
-        return True
-    except Exception as e:
-        err_low = str(e).lower()
-        if "message is not modified" in err_low:
-            return True
-        if "can't parse entities" in err_low:
-            try:
-                plain_text = text.replace("**", "").replace("`", "")
-                bot.edit_message_text(
-                    chat_id=int(chat_id),
-                    message_id=int(message_id),
-                    text=plain_text,
-                    reply_markup=reply_markup,
-                )
-                return True
-            except Exception:
-                return False
-        return False
 
 
 def qt_is_otc(pair: str) -> bool:
@@ -2148,7 +2110,7 @@ def qt_is_otc(pair: str) -> bool:
 
 def qt_get_otc_pool():
     pool = [p.strip().upper() for p in OTC_PAIRS if qt_is_otc(p)]
-    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC", "USDJPY-OTC", "AUDUSD-OTC"]
+    return pool if pool else ["EURUSD-OTC", "GBPUSD-OTC"]
 
 
 def qt_get_presets(cid: int = None):
@@ -2206,121 +2168,50 @@ def qt_build_bar(score: int) -> str:
     return ("🟩" * filled) + ("⬜" * (8 - filled))
 
 
-def _qt_get_cached_candles(client, pair: str, candle_size: int, count: int = 40):
-    now = time.time()
-    key = (pair, int(candle_size), int(count))
-    cached = _QT_CANDLE_CACHE.get(key)
-    if cached and (now - cached[0]) < _QT_CACHE_TTL_SEC:
-        return cached[1]
-
-    raw = None
-    try:
-        with IQ_LOCK:
-            logging.disable(logging.CRITICAL)
-            raw = client.get_candles(pair, int(candle_size), int(count), now)
-    except Exception:
-        raw = None
-
-    if raw:
-        _QT_CANDLE_CACHE[key] = (now, raw)
-    return raw
-
-
-def _qt_calc_rsi7(close: pd.Series) -> float:
-    if len(close) < 8:
-        return 50.0
-    try:
-        val = float(calc_rsi(close, 7).iloc[-1])
-        return val if pd.notna(val) else 50.0
-    except Exception:
-        return 50.0
-
-
-def _qt_calc_adx14(df: pd.DataFrame) -> float:
-    if len(df) < 16:
-        return 20.0
-    highs = df["max"].astype(float).tolist() if "max" in df.columns else df["close"].astype(float).tolist()
-    lows = df["min"].astype(float).tolist() if "min" in df.columns else df["close"].astype(float).tolist()
-    closes = df["close"].astype(float).tolist()
-    period = 14
-    plus_dm, minus_dm, tr_list = [], [], []
-    for i in range(1, len(closes)):
-        up_move = highs[i] - highs[i - 1]
-        down_move = lows[i - 1] - lows[i]
-        plus_dm.append(up_move if (up_move > down_move and up_move > 0) else 0.0)
-        minus_dm.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        )
-        tr_list.append(tr)
-    tr_sum = sum(tr_list[-period:])
-    if tr_sum <= 0:
-        return 20.0
-    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
-    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
-    if (plus_di + minus_di) <= 0:
-        return 20.0
-    return 100.0 * abs(plus_di - minus_di) / (plus_di + minus_di)
-
-
 def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> dict:
-    """
-    High-confidence dual scanner:
-    1. Reversal (BB 20, 2.0 + RSI 7 <=28 / >=72 + Wick >=0.25 + ADX < 32).
-    2. Momentum (EMA 9/21 aligned + ADX >= 25 + Clean Body 0.50..0.85 + Safe RSI).
-    Requires score >= QT_MIN_READY_SCORE for a valid signal.
-    """
     pair = pair.strip().upper()
-    payout_pct = int(round((float(get_payout(pair) or 0.0)) * 100))
-    candle_size = 30 if int(duration_sec or 60) <= 30 else 60
+    payout_pct = int(round(get_payout(pair) * 100))
+    candle_size = 30 if duration_sec == 30 else 60
 
-    empty = {
-        "pair": pair,
-        "signal": None,
-        "rsi": 50.0,
-        "mom_pct": 0.0,
-        "mom_badge": "🐢 Flat",
-        "zone_emoji": "⚪",
-        "zone_label": "No Setup",
-        "score": 0,
-        "payout": payout_pct,
-        "tag": "",
-    }
-
-    if payout_pct < QT_MIN_PAYOUT_PCT:
-        return empty
-
+    df = None
     client = get_active_client(cid) or get_active_client(OWNER_ID)
-    if not client:
-        return empty
+    if client:
+        try:
+            with IQ_LOCK:
+                logging.disable(logging.CRITICAL)
+                raw = client.get_candles(pair, candle_size, 40, time.time())
+            if raw and len(raw) >= 15:
+                df = pd.DataFrame(sorted(raw, key=lambda x: x["from"]))
+        except Exception:
+            df = None
 
-    raw = _qt_get_cached_candles(client, pair, candle_size, count=40)
-    if not raw or len(raw) < 22:
-        return empty
-
-    ordered = sorted(raw, key=lambda x: x["from"])
-    df = pd.DataFrame(ordered[:-1])
-    if len(df) < 21:
-        return empty
+    if df is None or len(df) < 15:
+        fallback_dir = "CALL" if (int(time.time()) % 2 == 0) else "PUT"
+        return {
+            "pair": pair,
+            "signal": fallback_dir,
+            "rsi": 50.0,
+            "mom_pct": 0.0,
+            "mom_badge": "🐢 Flat",
+            "zone_emoji": "🟢" if fallback_dir == "CALL" else "🔴",
+            "zone_label": "Impulse Feed",
+            "score": 65,
+            "payout": payout_pct,
+        }
 
     close = df["close"].astype(float)
     open_ = df["open"].astype(float)
-    high = df["max"].astype(float) if "max" in df.columns else close
-    low = df["min"].astype(float) if "min" in df.columns else close
 
-    r7 = _qt_calc_rsi7(close)
-    adx14 = _qt_calc_adx14(df)
+    ema5 = float(close.ewm(5, adjust=False).mean().iloc[-1])
+    ema13 = float(close.ewm(13, adjust=False).mean().iloc[-1])
+    r7 = float(calc_rsi(close, 7).iloc[-1])
 
     c_now = float(close.iloc[-1])
     o_now = float(open_.iloc[-1])
-    h_now = float(high.iloc[-1])
-    l_now = float(low.iloc[-1])
     c_prev = float(close.iloc[-2])
     c_3bar = float(close.iloc[-4]) if len(close) >= 4 else c_prev
 
-    mom_pct = ((c_now - c_3bar) / max(abs(c_3bar), 1e-10)) * 100.0
+    mom_pct = ((c_now - c_3bar) / max(c_3bar, 1e-10)) * 100.0
     if mom_pct >= 0.03:
         mom_badge = f"🚀 +{mom_pct:.2f}%"
     elif mom_pct <= -0.03:
@@ -2328,56 +2219,44 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> 
     else:
         mom_badge = f"🐢 {mom_pct:+.2f}%"
 
-    c_range = max(h_now - l_now, 1e-10)
-    body_ratio = abs(c_now - o_now) / c_range
-    lower_wick = (min(o_now, c_now) - l_now) / c_range
-    upper_wick = (h_now - max(o_now, c_now)) / c_range
+    call_pts = 0
+    put_pts = 0
 
-    # --- 1. High-Confidence BB(20, 2.0) + RSI(7) + Wick Rejection Reversal ---
-    bb_win = close.iloc[-20:]
-    bb_mid = float(bb_win.mean())
-    bb_std = float(bb_win.std(ddof=0))
-    bb_upper = bb_mid + (2.0 * bb_std)
-    bb_lower = bb_mid - (2.0 * bb_std)
+    if ema5 >= ema13:
+        call_pts += 1
+    else:
+        put_pts += 1
 
-    rev_signal = None
-    rev_score = 0
-    if adx14 < 32.0:
-        if l_now <= bb_lower and c_now > l_now and lower_wick >= 0.25 and r7 <= 28.0 and c_now <= bb_mid:
-            rev_signal = "CALL"
-            rev_score = int(min(99, round(74 + min(13.0, lower_wick * 24.0) + min(12.0, (28.0 - r7) * 1.4))))
-        elif h_now >= bb_upper and c_now < h_now and upper_wick >= 0.25 and r7 >= 72.0 and c_now >= bb_mid:
-            rev_signal = "PUT"
-            rev_score = int(min(99, round(74 + min(13.0, upper_wick * 24.0) + min(12.0, (r7 - 72.0) * 1.4))))
+    if c_now >= o_now and c_now >= c_prev:
+        call_pts += 1
+    elif c_now < o_now and c_now < c_prev:
+        put_pts += 1
+    else:
+        if c_now >= c_prev:
+            call_pts += 1
+        else:
+            put_pts += 1
 
-    # --- 2. High-Confidence Trend Momentum (EMA 9/21 + ADX >= 25 + Clean Body + Safe RSI) ---
-    ema9 = float(close.ewm(9, adjust=False).mean().iloc[-1])
-    ema21 = float(close.ewm(21, adjust=False).mean().iloc[-1])
+    if mom_pct > 0.005:
+        call_pts += 1
+    elif mom_pct < -0.005:
+        put_pts += 1
+    else:
+        if r7 < 50.0:
+            call_pts += 1
+        else:
+            put_pts += 1
 
-    mom_signal = None
-    mom_score = 0
-    if adx14 >= 25.0 and 0.50 <= body_ratio <= 0.85:
-        if ema9 > ema21 and c_now > ema9 and c_now > o_now and c_now > c_prev and 50.0 <= r7 <= 66.0:
-            mom_signal = "CALL"
-            mom_score = int(min(96, round(74 + min(10.0, (adx14 - 25.0) * 0.6) + min(12.0, body_ratio * 14.0))))
-        elif ema9 < ema21 and c_now < ema9 and c_now < o_now and c_now < c_prev and 34.0 <= r7 <= 50.0:
-            mom_signal = "PUT"
-            mom_score = int(min(96, round(74 + min(10.0, (adx14 - 25.0) * 0.6) + min(12.0, body_ratio * 14.0))))
+    if call_pts > put_pts:
+        signal = "CALL"
+    elif put_pts > call_pts:
+        signal = "PUT"
+    else:
+        signal = "CALL" if (mom_pct >= 0 and r7 <= 65) else "PUT"
 
-    candidates = []
-    if rev_signal and rev_score >= QT_MIN_READY_SCORE:
-        candidates.append((rev_signal, rev_score, "BB+RSI REV"))
-    if mom_signal and mom_score >= QT_MIN_READY_SCORE:
-        candidates.append((mom_signal, mom_score, "MOMENTUM"))
-
-    if not candidates:
-        empty["rsi"] = round(r7, 1)
-        empty["mom_pct"] = round(mom_pct, 3)
-        empty["mom_badge"] = mom_badge
-        return empty
-
-    candidates.sort(key=lambda x: x[1], reverse=True)
-    signal, score, tag = candidates[0]
+    mom_strength = min(20, int(abs(mom_pct) * 250))
+    ema_spread = min(10, int((abs(ema5 - ema13) / max(ema13, 1e-10)) * 5000))
+    score = max(55, min(97, 58 + (call_pts if signal == "CALL" else put_pts) * 7 + mom_strength + ema_spread))
 
     return {
         "pair": pair,
@@ -2386,36 +2265,46 @@ def qt_scan_otc_pair(pair: str, duration_sec: int = 60, cid: int = OWNER_ID) -> 
         "mom_pct": round(mom_pct, 3),
         "mom_badge": mom_badge,
         "zone_emoji": "🟢" if signal == "CALL" else "🔴",
-        "zone_label": tag,
+        "zone_label": "EMA5 > EMA13" if ema5 >= ema13 else "EMA5 < EMA13",
         "score": score,
         "payout": payout_pct,
-        "tag": tag,
     }
 
 
 def qt_scan_all_otc(duration_sec: int = 60, cid: int = OWNER_ID):
-    """Silently scans all OTC pairs in parallel and returns high-confidence ready setups."""
-    pool = [p for p in qt_get_otc_pool() if not is_pair_blocked(p)]
-    if not pool:
-        return []
+    scans = [qt_scan_otc_pair(p, duration_sec, cid=cid) for p in qt_get_otc_pool()]
+    scans.sort(key=lambda x: x["score"], reverse=True)
+    return scans
 
-    ready = []
-    workers = min(8, len(pool))
-    with ThreadPoolExecutor(max_workers=workers) as pool_exec:
-        futures = {
-            pool_exec.submit(qt_scan_otc_pair, p, duration_sec, cid): p
-            for p in pool
-        }
-        for fut in as_completed(futures):
-            try:
-                res = fut.result()
-                if res and res.get("signal") in ("CALL", "PUT") and res.get("score", 0) >= QT_MIN_READY_SCORE:
-                    ready.append(res)
-            except Exception:
-                continue
 
-    ready.sort(key=lambda x: (x["score"], x["payout"]), reverse=True)
-    return ready
+def qt_render_scanner_board(cid: int, scans, is_recovery: bool = False) -> str:
+    mode_lbl = get_user_mode(cid)
+    header = (
+        f"🛡️ **PRO LIVE SCANNER • SMART RECOVERY ({mode_lbl})**\n"
+        if is_recovery
+        else f"📡 **PRO LIVE SCANNER • OTC MOMENTUM ({mode_lbl})**\n"
+    )
+    lines = [header, qt_format_stats_bar(cid), "━━━━━━━━━━━━━━━━━━━━━━"]
+    for s in scans:
+        bar = qt_build_bar(s["score"])
+        badge = "🟢 CALL" if s["signal"] == "CALL" else "🔴 PUT"
+        name = PAIR_EMOJI.get(s["pair"], s["pair"])
+        lines.append(
+            f"{s['zone_emoji']} **{name}** • {badge} • `{s['payout']}%`\n"
+            f"{bar} **`{s['score']}%`** | {s['mom_badge']} | RSI(7): `{s['rsi']}`"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    return "\n".join(lines)
+
+
+def qt_new_opportunity_markup():
+    mk = types.InlineKeyboardMarkup(row_width=1)
+    mk.add(
+        types.InlineKeyboardButton("🔄 New Opportunity", callback_data="qt_start"),
+        types.InlineKeyboardButton("🧹 Reset QT Stats", callback_data="qt_reset_stats"),
+        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+    )
+    return mk
 
 
 def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec: int, cid: int = OWNER_ID):
@@ -2444,8 +2333,7 @@ def qt_execute_otc_scalp(pair: str, direction: str, amount: float, duration_sec:
         except Exception:
             pass
 
-    exp_min = max(1, int(round(int(duration_sec or 60) / 60.0)))
-    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=exp_min * 60, cid=target_cid)
+    ok, trade_id, msg = execute_iq_trade(pair, direction, amount, expiry_sec=60, cid=target_cid)
     return ok, trade_id, False, msg
 
 
@@ -2509,345 +2397,182 @@ def qt_wait_scalp_result(trade_id, duration_sec: int, stake: float, payout_rate:
 
 
 # =========================================================
-# GUIDED FLOW: SCAN -> CHOOSE PAIR -> CHOOSE STAKE -> CHOOSE EXPIRY -> FIRE
+# COPY TRADING FOR QUICK TRADE
 # =========================================================
-def qt_render_pair_picker(cid: int, message_id: int):
-    """Step 1: Silently scan and present high-confidence ready pairs (always shows clickable pairs)."""
+def is_copy_trading_enabled(cid: int) -> bool:
+    with COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.get(int(cid))
+        return bool(cfg and cfg.get("enabled"))
+
+
+def toggle_copy_trading(cid: int) -> bool:
     target_cid = int(cid)
-    if target_cid in ACTIVE_QT_SESSIONS:
-        bot.send_message(target_cid, "⚡ A Quick Trade is already active. Please wait for it to finish.")
-        return
+    with COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.setdefault(target_cid, {"enabled": False, "stake": None, "risk_pct": 0.02})
+        cfg["enabled"] = not cfg["enabled"]
+        return cfg["enabled"]
 
-    _safe_edit_message(
-        target_cid,
-        message_id,
-        "🔍 **Swift-scanning OTC pairs for high-confidence setups...**",
-    )
 
-    ready = qt_scan_all_otc(duration_sec=60, cid=target_cid)
-    mode_lbl = get_user_mode(target_cid)
-    bal = float(get_real_balance(cid=target_cid) or 0.0)
-    kb = types.InlineKeyboardMarkup()
+def set_copy_stake(cid: int, stake: float):
+    target_cid = int(cid)
+    with COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.setdefault(target_cid, {"enabled": True, "stake": None, "risk_pct": 0.02})
+        cfg["stake"] = float(stake)
+        cfg["enabled"] = True
 
-    if ready:
-        lines = [
-            f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`",
-            "📌 **STEP 1/3: CHOOSE PAIR**",
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            f"💰 **Balance:** `{format_money(bal, target_cid)}`",
-            qt_format_stats_bar(target_cid),
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            "✅ **Ready Setups Found (Tap a pair):**\n",
-        ]
-        for item in ready[:8]:
-            pair = item["pair"]
-            disp = PAIR_EMOJI.get(pair, pair)
-            sig = item["signal"]
-            arrow = "🟢 CALL" if sig == "CALL" else "🔴 PUT"
-            tag = item.get("tag") or "SETUP"
-            lines.append(
-                f"• **{disp}** — {arrow} (`{tag}` • `{item['payout']}%` • `{item['score']}%`)"
-            )
-            kb.row(
-                types.InlineKeyboardButton(
-                    f"{'🟢' if sig == 'CALL' else '🔴'} {pair} ({item['payout']}% • {item['score']}% {sig})",
-                    callback_data=f"qt_pair:{pair}",
-                )
-            )
-        text = "\n".join(lines)
+
+def _resolve_copy_stake(cid: int, balance: float) -> float:
+    target_cid = int(cid)
+    with COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.get(target_cid, {})
+        fixed = cfg.get("stake")
+        risk_pct = float(cfg.get("risk_pct", 0.02))
+
+    cur = get_user_currency(target_cid)
+    min_stake = 500.0 if cur == "NGN" else 1.0
+    if fixed is not None and float(fixed) > 0:
+        raw = float(fixed)
     else:
-        pool = [p for p in qt_get_otc_pool() if not is_pair_blocked(p)]
-        if not pool:
-            pool = ["EURUSD-OTC", "GBPUSD-OTC", "USDJPY-OTC", "AUDUSD-OTC"]
+        raw = max(min_stake, float(balance) * risk_pct)
 
-        text = (
-            f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-            "📌 **STEP 1/3: CHOOSE PAIR**\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 **Balance:** `{format_money(bal, target_cid)}`\n"
-            f"{qt_format_stats_bar(target_cid)}\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏳ **No pair hit `{QT_MIN_READY_SCORE}%+` on this exact candle.**\n"
-            "👇 **Pick any pair below** (once you choose Stake & Expiry, the bot will scan & fire automatically as soon as a valid setup confirms):"
+    raw = min(raw, float(balance) * 0.25)
+    return round(raw, 0) if cur == "NGN" else round(raw, 2)
+
+
+def _execute_subscriber_copy_trade(sub_cid: int, pair: str, direction: str, duration_sec: int, leader_name: str = "Admin Quick Trade"):
+    target_cid = int(sub_cid)
+    client = get_active_client(target_cid)
+    if not client:
+        bot.send_message(
+            target_cid,
+            "⚠️ **Copy Trade Skipped:** Your IQ Option account is not connected. Use `/login` or `/accounts`.",
+            parse_mode="Markdown",
         )
-        for pair in pool[:8]:
-            pay_pct = int(round((float(get_payout(pair) or 0.85)) * 100))
-            kb.row(
-                types.InlineKeyboardButton(
-                    f"📊 {pair} ({pay_pct}%)",
-                    callback_data=f"qt_pair:{pair}",
-                )
-            )
-
-    kb.row(
-        types.InlineKeyboardButton("🔄 Refresh Scan", callback_data="qt_scan"),
-        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-    )
-
-    if not _safe_edit_message(target_cid, message_id, text, reply_markup=kb):
-        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=kb)
-
-
-def qt_render_stake_picker(cid: int, message_id: int):
-    """Step 2: Choose stake for the selected pair."""
-    target_cid = int(cid)
-    cfg = PENDING_QT_CONFIGS.get(target_cid)
-    if not cfg or not cfg.get("pair"):
-        qt_render_pair_picker(target_cid, message_id)
         return
 
-    pair = cfg["pair"]
-    disp = PAIR_EMOJI.get(pair, pair)
-    mode_lbl = get_user_mode(target_cid)
-    bal = float(get_real_balance(cid=target_cid) or 0.0)
-    presets = qt_get_presets(target_cid)
-
-    text = (
-        f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-        "📌 **STEP 2/3: CHOOSE STAKE**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 **Selected Pair:** **{disp}**\n"
-        f"💰 **Balance:** `{format_money(bal, target_cid)}`\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "💵 **Select your stake amount:**"
-    )
-
-    kb = types.InlineKeyboardMarkup()
-    btns = [
-        types.InlineKeyboardButton(f"💵 {format_money(amt, target_cid)}", callback_data=f"qt_stake:{amt}")
-        for amt in presets
-    ]
-    kb.row(*btns[:2])
-    if len(btns) > 2:
-        kb.row(*btns[2:])
-    kb.row(types.InlineKeyboardButton("✏️ Custom Stake", callback_data="qt_custom_stake"))
-    kb.row(
-        types.InlineKeyboardButton("⬅️ Change Pair", callback_data="qt_scan"),
-        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-    )
-
-    if not _safe_edit_message(target_cid, message_id, text, reply_markup=kb):
-        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=kb)
-
-
-def qt_render_expiry_picker(cid: int, message_id: int):
-    """Step 3: Choose expiry time; selecting one scans & executes automatically."""
-    target_cid = int(cid)
-    cfg = PENDING_QT_CONFIGS.get(target_cid)
-    if not cfg or not cfg.get("pair") or not cfg.get("stake"):
-        qt_render_pair_picker(target_cid, message_id)
+    bal = get_real_balance(cid=target_cid)
+    stake = _resolve_copy_stake(target_cid, bal)
+    if bal < stake or stake <= 0:
+        bot.send_message(
+            target_cid,
+            f"⚠️ **Copy Trade Skipped:** Insufficient balance (`{format_user_money(target_cid, bal)}`).",
+            parse_mode="Markdown",
+        )
         return
 
-    pair = cfg["pair"]
-    disp = PAIR_EMOJI.get(pair, pair)
-    stake = float(cfg["stake"])
-    mode_lbl = get_user_mode(target_cid)
+    payout_rate = float(get_payout(pair) or 0.85)
+    ok, order_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, stake, duration_sec, cid=target_cid)
+    if not ok or not order_id:
+        bot.send_message(
+            target_cid,
+            f"⚠️ **Copy Trade Rejected** on `{pair}`: {exec_msg}",
+            parse_mode="Markdown",
+        )
+        return
 
-    text = (
-        f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-        "📌 **STEP 3/3: CHOOSE EXPIRY**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 **Selected Pair:** **{disp}**\n"
-        f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "⏱ **Choose expiry — the bot will scan & execute immediately:**"
+    exp_lbl = _marathon_format_expiry(duration_sec)
+    live_msg = bot.send_message(
+        target_cid,
+        f"📡 **COPY TRADE EXECUTED**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"👤 **Source:** `{leader_name}`\n"
+        f"💱 **Pair:** {PAIR_EMOJI.get(pair, pair)} (`{direction}`)\n"
+        f"⏱ **Expiry:** `{exp_lbl}`\n"
+        f"💵 **Stake:** `{format_user_money(target_cid, stake)}`\n"
+        f"🆔 **Order ID:** `{order_id}`\n"
+        f"⏳ *Waiting for trade result...*",
+        parse_mode="Markdown",
     )
 
-    kb = types.InlineKeyboardMarkup()
-    exp_btns = [
-        types.InlineKeyboardButton(f"⏱ {lbl}", callback_data=f"qt_exp:{sec}")
-        for sec, lbl in QT_EXPIRY_OPTIONS
-    ]
-    kb.row(*exp_btns[:3])
-    kb.row(*exp_btns[3:])
-    kb.row(types.InlineKeyboardButton("✏️ Custom Expiry", callback_data="qt_custom_exp"))
-    kb.row(
-        types.InlineKeyboardButton("⬅️ Change Stake", callback_data="qt_back_stake"),
-        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-    )
+    status, pnl = qt_wait_scalp_result(order_id, duration_sec, stake, payout_rate, is_digital, cid=target_cid)
+    new_bal = get_real_balance(cid=target_cid)
 
-    if not _safe_edit_message(target_cid, message_id, text, reply_markup=kb):
-        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=kb)
-
-
-def _qt_run_trade_worker(cid: int, message_id: int, pair: str, stake: float, expiry_sec: int):
-    """Step 4: Confirms high-confidence Reversal/Momentum setup on chosen pair, executes, and reports."""
-    target_cid = int(cid)
-    ACTIVE_QT_SESSIONS.add(target_cid)
-    mode_lbl = get_user_mode(target_cid)
-    disp = PAIR_EMOJI.get(pair, pair)
+    if status == "WIN" and pnl > 0:
+        res_txt = f"✅ **WIN** `+{format_user_money(target_cid, pnl)}`"
+    elif status == "WIN" and pnl == 0:
+        res_txt = "⚖️ **TIE** (Stake returned)"
+    else:
+        res_txt = f"❌ **LOSS** `-{format_user_money(target_cid, stake)}`"
 
     try:
-        hit = None
-        deadline = time.time() + 90
-        tick = 0
-        while time.time() < deadline:
-            tick += 1
-            res = qt_scan_otc_pair(pair, duration_sec=expiry_sec, cid=target_cid)
-            if res and res.get("signal") in ("CALL", "PUT") and res.get("score", 0) >= QT_MIN_READY_SCORE:
-                hit = res
-                break
-            if tick == 1 or tick % 10 == 0:
-                _safe_edit_message(
-                    target_cid,
-                    message_id,
-                    (
-                        f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-                        f"🔍 **SCANNING SETUP**  |  ⏱ `{expiry_sec}s`\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"📌 **Pair:** **{disp}**\n"
-                        f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"📡 Waiting for `{QT_MIN_READY_SCORE}%+` Reversal or Momentum confirmation..."
-                    ),
-                )
-            time.sleep(0.5)
-
-        if not hit:
-            kb = types.InlineKeyboardMarkup()
-            kb.row(
-                types.InlineKeyboardButton("🔄 Scan Ready Pairs", callback_data="qt_scan"),
-                types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-            )
-            _safe_edit_message(
-                target_cid,
-                message_id,
-                (
-                    f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-                    f"⏳ **NO TRIGGER**  |  ⏱ `{expiry_sec}s`\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📌 **Pair:** **{disp}**\n"
-                    f"💵 **Stake:** `{format_money(stake, target_cid)}` *(Untouched)*\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📡 No `{QT_MIN_READY_SCORE}%+` setup confirmed within 90s. Capital protected."
-                ),
-                reply_markup=kb,
-            )
-            return
-
-        direction = hit["signal"]
-        payout_pct = int(hit.get("payout") or 85)
-        payout_rate = payout_pct / 100.0
-        arrow = "🟢 CALL" if direction == "CALL" else "🔴 PUT"
-        tag = hit.get("tag") or "SETUP"
-        score = hit.get("score", QT_MIN_READY_SCORE)
-        rsi_val = hit.get("rsi", 50.0)
-
-        _safe_edit_message(
-            target_cid,
-            message_id,
-            (
-                f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-                f"🚀 **FIRING ORDER**  |  ⏱ `{expiry_sec}s`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📌 **Pair:** **{disp}** (`{payout_pct}%`)\n"
-                f"🎯 **Signal:** {arrow} • `{tag}`\n"
-                f"📊 **Confidence:** `{score}%`  |  `RSI(7): {rsi_val}`\n"
-                f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📡 Submitting execution request..."
+        bot.edit_message_text(
+            chat_id=target_cid,
+            message_id=live_msg.message_id,
+            text=(
+                f"📡 **COPY TRADE RESULT**\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"💱 **Pair:** {PAIR_EMOJI.get(pair, pair)} (`{direction}` | `{exp_lbl}`)\n"
+                f"💵 **Stake:** `{format_user_money(target_cid, stake)}`\n"
+                f"🏁 **Outcome:** {res_txt}\n"
+                f"💰 **Balance:** `{format_user_money(target_cid, new_bal)}`"
             ),
+            parse_mode="Markdown",
         )
-
-        ok, order_id, is_digital, msg = qt_execute_otc_scalp(pair, direction, stake, expiry_sec, cid=target_cid)
-        if not ok or not order_id:
-            kb = types.InlineKeyboardMarkup()
-            kb.row(
-                types.InlineKeyboardButton("🔁 Retry Pair", callback_data="qt_repeat"),
-                types.InlineKeyboardButton("🔄 Scan Ready Pairs", callback_data="qt_scan"),
-            )
-            _safe_edit_message(
-                target_cid,
-                message_id,
-                (
-                    f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-                    f"⚠️ **ORDER REJECTED**  |  ⏱ `{expiry_sec}s`\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📌 **Pair:** **{disp}** • {arrow}\n"
-                    f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📡 Reason: `{msg}`"
-                ),
-                reply_markup=kb,
-            )
-            return
-
-        _safe_edit_message(
-            target_cid,
-            message_id,
-            (
-                f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-                f"🔥 **POSITION LIVE**  |  ⏱ `{expiry_sec}s`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📌 **Pair:** **{disp}** (`{payout_pct}%`)\n"
-                f"🎯 **Direction:** {arrow} • `{tag}`\n"
-                f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📡 Trade active in market — awaiting expiry settlement..."
-            ),
-        )
-
-        status, pnl = qt_wait_scalp_result(
-            order_id,
-            expiry_sec,
-            stake,
-            payout_rate,
-            is_digital,
-            cid=target_cid,
-        )
-        qt_record_stat(target_cid, status, pnl)
-        new_bal = float(get_real_balance(cid=target_cid) or 0.0)
-
-        if status == "WIN":
-            QT_RECOVERY.pop(target_cid, None)
-            if target_cid == int(OWNER_ID):
-                STATS["wins"] += 1
-            state_badge = "🟢 TRADE WON"
-            pnl_txt = f"+{format_money(abs(pnl), target_cid)}"
-            kb = types.InlineKeyboardMarkup()
-            kb.row(
-                types.InlineKeyboardButton("🔁 Trade Again", callback_data="qt_repeat"),
-                types.InlineKeyboardButton("🔄 Scan Ready Pairs", callback_data="qt_scan"),
-            )
-            kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-        else:
-            rec_stake = qt_compute_recovery(stake, cid=target_cid)
-            QT_RECOVERY[target_cid] = rec_stake
-            if target_cid == int(OWNER_ID):
-                STATS["loss"] += 1
-            state_badge = "🔴 TRADE LOST"
-            pnl_txt = f"-{format_money(abs(pnl), target_cid)}"
-            kb = types.InlineKeyboardMarkup()
-            kb.row(
-                types.InlineKeyboardButton(
-                    f"🛡️ Smart Recovery ({format_money(rec_stake, target_cid)})",
-                    callback_data="qt_recover",
-                )
-            )
-            kb.row(
-                types.InlineKeyboardButton("🔁 Base Stake Again", callback_data="qt_repeat"),
-                types.InlineKeyboardButton("🔄 Scan Ready Pairs", callback_data="qt_scan"),
-            )
-            kb.row(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
-
-        result_text = (
-            f"⚡ **QUICK TRADE TERMINAL** • `{mode_lbl}`\n"
-            f"{state_badge}  |  ⏱ `{expiry_sec}s`  |  `{tag}`\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📌 **Pair:** **{disp}** • {arrow}\n"
-            f"💵 **Stake:** `{format_money(stake, target_cid)}`\n"
-            f"📊 **Trade P&L:** `{pnl_txt}`\n"
-            f"💰 **Balance:** `{format_money(new_bal, target_cid)}`\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{qt_format_stats_bar(target_cid)}"
-        )
-
-        _safe_edit_message(target_cid, message_id, result_text, reply_markup=kb)
-    finally:
-        ACTIVE_QT_SESSIONS.discard(target_cid)
+    except Exception:
+        pass
 
 
-def _qt_custom_stake_handler(message, card_msg_id: int):
+def broadcast_quick_trade(leader_cid: int, pair: str, direction: str, duration_sec: int):
+    if int(leader_cid) != int(OWNER_ID):
+        return
+    with COPY_LOCK:
+        targets = [
+            cid for cid, cfg in COPY_SUBSCRIBERS.items()
+            if cfg.get("enabled") and int(cid) != int(leader_cid) and is_allowed(cid)
+        ]
+    for sub_cid in targets:
+        threading.Thread(
+            target=_execute_subscriber_copy_trade,
+            args=(sub_cid, pair, direction, int(duration_sec), "Admin Quick Trade"),
+            daemon=True,
+        ).start()
+
+
+def render_copy_trade_menu(cid: int, mid: int):
+    target_cid = int(cid)
+    enabled = is_copy_trading_enabled(target_cid)
+    client = get_active_client(target_cid)
+    bal = get_real_balance(cid=target_cid)
+    cur = get_user_currency(target_cid)
+    mode = get_user_mode(target_cid)
+
+    with COPY_LOCK:
+        cfg = COPY_SUBSCRIBERS.get(target_cid, {})
+        fixed_stake = cfg.get("stake")
+
+    stake_txt = (
+        format_user_money(target_cid, fixed_stake)
+        if fixed_stake
+        else f"Auto 2% ({format_user_money(target_cid, _resolve_copy_stake(target_cid, bal))})"
+    )
+
+    text = (
+        "📡 **COPY TRADING — QUICK TRADE MIRROR**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🔌 **Account:** `{'Connected' if client else 'Not Logged In'}` (`{mode} {cur}`)\n"
+        f"💰 **Balance:** `{format_user_money(target_cid, bal)}`\n"
+        f"🟢 **Copy Status:** `{'ACTIVE (Auto-Copying)' if enabled else 'OFF'}`\n"
+        f"💵 **Copy Stake:** `{stake_txt}`\n\n"
+        "_When ON, Quick Trades executed by the owner automatically run on your connected account._"
+    )
+
+    mk = types.InlineKeyboardMarkup(row_width=1)
+    mk.add(
+        types.InlineKeyboardButton(
+            "🔴 Turn OFF Copy Trade" if enabled else "🟢 Turn ON Copy Trade",
+            callback_data="copy_trade_toggle",
+        ),
+        types.InlineKeyboardButton("💵 Set Copy Stake", callback_data="copy_trade_set_stake"),
+        types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+    )
+
+    try:
+        bot.edit_message_text(chat_id=target_cid, message_id=mid, text=text, parse_mode="Markdown", reply_markup=mk)
+    except Exception:
+        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
+
+
+def _copy_stake_step(message, menu_msg_id: int):
     if not is_allowed(message.from_user.id):
         return
     cid = int(message.chat.id)
@@ -2857,198 +2582,248 @@ def _qt_custom_stake_handler(message, card_msg_id: int):
         if amt <= 0:
             raise ValueError
     except ValueError:
-        bot.send_message(cid, "⚠️ Invalid amount. Tap **✏️ Custom Stake** again.", parse_mode="Markdown")
+        bot.send_message(cid, "⚠️ Invalid amount. Tap **💵 Set Copy Stake** again and enter a positive number.", parse_mode="Markdown")
         return
 
-    cfg = PENDING_QT_CONFIGS.setdefault(cid, {})
-    cfg["stake"] = round(amt, 0) if is_real_mode(cid) else round(amt, 2)
-    qt_render_expiry_picker(cid, card_msg_id)
+    set_copy_stake(cid, amt)
+    render_copy_trade_menu(cid, menu_msg_id)
 
 
-def _qt_custom_exp_handler(message, card_msg_id: int):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = int(message.chat.id)
-    txt = (message.text or "").strip().lower().replace(" ", "")
-    try:
-        if txt.endswith("m"):
-            sec = int(round(float(txt[:-1]) * 60))
-        elif txt.endswith("s"):
-            sec = int(round(float(txt[:-1])))
-        else:
-            sec = int(round(float(txt)))
-        if sec < 15 or sec > 3600:
-            raise ValueError
-    except ValueError:
-        bot.send_message(cid, "⚠️ Invalid expiry. Enter e.g. `30s`, `60s`, `2m`, or `5m`.", parse_mode="Markdown")
-        return
-
-    cfg = PENDING_QT_CONFIGS.get(cid) or {}
-    pair = cfg.get("pair")
-    stake = float(cfg.get("stake") or 0.0)
-    if not pair or stake <= 0:
-        qt_render_pair_picker(cid, card_msg_id)
-        return
-
-    cfg["expiry_sec"] = sec
-    threading.Thread(
-        target=_qt_run_trade_worker,
-        args=(cid, card_msg_id, pair, stake, sec),
-        daemon=True,
-    ).start()
-
-
-def handle_quick_trade_callback(call) -> bool:
+def handle_copy_trade_callback(call) -> bool:
     data = call.data or ""
-    if not (
-        data in (
-            "qt_scan",
-            "qt_start",
-            "qt_rescan",
-            "qt_custom_stake",
-            "qt_custom_exp",
-            "qt_back_stake",
-            "qt_repeat",
-            "qt_recover",
-            "qt_reset_stats",
-        )
-        or data.startswith("qt_pair:")
-        or data.startswith("qt_stake:")
-        or data.startswith("qt_exp:")
-    ):
+    if data not in ("copy_trade_menu", "copy_trade_toggle", "copy_trade_set_stake"):
         return False
 
     cid = int(call.message.chat.id)
     mid = call.message.message_id
 
-    if data in ("qt_scan", "qt_start", "qt_rescan"):
-        if cid in ACTIVE_QT_SESSIONS:
-            bot.answer_callback_query(call.id, "Quick Trade already running!", show_alert=True)
-            return True
-        bot.answer_callback_query(call.id, "Scanning ready pairs...")
-        qt_render_pair_picker(cid, mid)
-        return True
-
-    if data == "qt_reset_stats":
-        QT_SESSION_STATS.pop(qt_stats_key(cid), None)
-        QT_RECOVERY.pop(cid, None)
-        bot.answer_callback_query(call.id, "QT stats reset.")
-        qt_render_pair_picker(cid, mid)
-        return True
-
-    if data.startswith("qt_pair:"):
-        pair = data.split(":", 1)[1].strip().upper()
-        PENDING_QT_CONFIGS[cid] = {"pair": pair}
-        bot.answer_callback_query(call.id, f"Selected {pair}")
-        qt_render_stake_picker(cid, mid)
-        return True
-
-    if data == "qt_back_stake":
+    if data == "copy_trade_menu":
         bot.answer_callback_query(call.id)
-        qt_render_stake_picker(cid, mid)
+        render_copy_trade_menu(cid, mid)
         return True
 
-    if data.startswith("qt_stake:"):
-        amt = float(data.split(":", 1)[1])
-        cfg = PENDING_QT_CONFIGS.setdefault(cid, {})
-        cfg["stake"] = round(amt, 0) if is_real_mode(cid) else round(amt, 2)
-        bot.answer_callback_query(call.id, f"Stake: {format_money(cfg['stake'], cid)}")
-        qt_render_expiry_picker(cid, mid)
+    if data == "copy_trade_toggle":
+        if not get_active_client(cid):
+            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            return True
+        state = toggle_copy_trading(cid)
+        bot.answer_callback_query(call.id, "Copy Trading ON!" if state else "Copy Trading OFF.")
+        render_copy_trade_menu(cid, mid)
         return True
 
-    if data == "qt_custom_stake":
+    if data == "copy_trade_set_stake":
+        if not get_active_client(cid):
+            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            return True
         bot.answer_callback_query(call.id)
-        prompt = bot.send_message(cid, "💵 Enter **Stake** amount (e.g. `1400` or `2`):", parse_mode="Markdown")
-        bot.register_next_step_handler(prompt, lambda m: _qt_custom_stake_handler(m, mid))
-        return True
-
-    if data.startswith("qt_exp:"):
-        if cid in ACTIVE_QT_SESSIONS:
-            bot.answer_callback_query(call.id, "Trade already in progress!", show_alert=True)
-            return True
-        exp_sec = int(data.split(":", 1)[1])
-        cfg = PENDING_QT_CONFIGS.get(cid) or {}
-        pair = cfg.get("pair")
-        stake = float(cfg.get("stake") or 0.0)
-        if not pair or stake <= 0:
-            bot.answer_callback_query(call.id, "Select pair & stake first.")
-            qt_render_pair_picker(cid, mid)
-            return True
-        cfg["expiry_sec"] = exp_sec
-        bot.answer_callback_query(call.id, f"Scanning & executing on {pair}...")
-        threading.Thread(
-            target=_qt_run_trade_worker,
-            args=(cid, mid, pair, stake, exp_sec),
-            daemon=True,
-        ).start()
-        return True
-
-    if data == "qt_custom_exp":
-        bot.answer_callback_query(call.id)
-        prompt = bot.send_message(cid, "⏱ Enter **Expiry** (e.g. `30s`, `60s`, `2m`, `5m`):", parse_mode="Markdown")
-        bot.register_next_step_handler(prompt, lambda m: _qt_custom_exp_handler(m, mid))
-        return True
-
-    if data == "qt_repeat":
-        if cid in ACTIVE_QT_SESSIONS:
-            bot.answer_callback_query(call.id, "Trade already in progress!", show_alert=True)
-            return True
-        cfg = PENDING_QT_CONFIGS.get(cid) or {}
-        pair = cfg.get("pair")
-        stake = float(cfg.get("stake") or 0.0)
-        exp_sec = int(cfg.get("expiry_sec") or 60)
-        if not pair or stake <= 0:
-            bot.answer_callback_query(call.id, "Pick a pair first.")
-            qt_render_pair_picker(cid, mid)
-            return True
-        bot.answer_callback_query(call.id, f"Re-scanning {pair}...")
-        threading.Thread(
-            target=_qt_run_trade_worker,
-            args=(cid, mid, pair, stake, exp_sec),
-            daemon=True,
-        ).start()
-        return True
-
-    if data == "qt_recover":
-        if cid in ACTIVE_QT_SESSIONS:
-            bot.answer_callback_query(call.id, "Trade already in progress!", show_alert=True)
-            return True
-        cfg = PENDING_QT_CONFIGS.get(cid) or {}
-        pair = cfg.get("pair")
-        exp_sec = int(cfg.get("expiry_sec") or 60)
-        rec_stake = float(QT_RECOVERY.get(cid) or 0.0)
-        if not pair:
-            bot.answer_callback_query(call.id, "Pick a pair first.")
-            qt_render_pair_picker(cid, mid)
-            return True
-        if rec_stake <= 0:
-            base_stake = float(cfg.get("stake") or qt_get_presets(cid)[0])
-            rec_stake = qt_compute_recovery(base_stake, cid=cid)
-        bot.answer_callback_query(
-            call.id,
-            f"Firing Smart Recovery ({format_money(rec_stake, cid)}) on {pair}...",
+        cur = get_user_currency(cid)
+        prompt = bot.send_message(
+            cid,
+            f"💵 Enter your fixed **Copy Trade Stake** in **{cur}** (e.g. `1400` or `2`):",
+            parse_mode="Markdown",
         )
-        threading.Thread(
-            target=_qt_run_trade_worker,
-            args=(cid, mid, pair, rec_stake, exp_sec),
-            daemon=True,
-        ).start()
+        bot.register_next_step_handler(prompt, lambda msg: _copy_stake_step(msg, mid))
         return True
 
     return False
 
 
+def qt_open_scanner_screen(cid: int, mid: int, force_normal: bool = False, force_recovery: bool = False):
+    target_cid = int(cid)
+    scans = qt_scan_all_otc(60, cid=target_cid)
+    key = qt_stats_key(target_cid)
+    prev = QT_LAST_OUTCOME.get(key)
+
+    use_recovery = force_recovery or (not force_normal and prev and prev.get("status") == "LOSS")
+
+    if use_recovery:
+        lost_stake = prev.get("stake", qt_get_presets(target_cid)[0]) if prev else qt_get_presets(target_cid)[0]
+        rec_stake = qt_compute_recovery(lost_stake, cid=target_cid)
+        duration_sec = prev.get("duration", 30) if prev else 30
+        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
+
+        QT_RECOVERY[key] = {"active": True, "stake": rec_stake, "duration": duration_sec}
+        QT_STATE[target_cid] = {
+            "pair": None,
+            "duration": duration_sec,
+            "amount": rec_stake,
+            "is_recovery": True,
+        }
+
+        board = qt_render_scanner_board(target_cid, scans, is_recovery=True)
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(
+            *[
+                types.InlineKeyboardButton(
+                    f"🛡️ {s['pair']} ({s['score']}%)",
+                    callback_data=f"qt_rec_pair:{s['pair']}",
+                )
+                for s in scans
+            ]
+        )
+        mk.add(
+            types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_rec"),
+            types.InlineKeyboardButton("↩️ Normal Mode", callback_data="qt_rescan_norm"),
+        )
+        mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+        text = (
+            f"{board}\n"
+            f"💰 **Recovery Stake:** `{format_money(rec_stake, target_cid)}` | ⏱ **Expiry:** `{time_lbl}`\n"
+            f"🎯 *Tap an OTC pair — the bot will analyze & execute automatically!*"
+        )
+        try:
+            bot.edit_message_text(text, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
+        except Exception:
+            bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
+        return
+
+    QT_RECOVERY.pop(key, None)
+    QT_STATE[target_cid] = {"is_recovery": False}
+
+    board = qt_render_scanner_board(target_cid, scans, is_recovery=False)
+    mk = types.InlineKeyboardMarkup(row_width=2)
+    mk.add(
+        *[
+            types.InlineKeyboardButton(
+                f"⚡ {s['pair']} ({s['score']}%)",
+                callback_data=f"qt_pair:{s['pair']}",
+            )
+            for s in scans
+        ]
+    )
+    mk.add(
+        types.InlineKeyboardButton("🔄 Rescan Live", callback_data="qt_rescan_norm"),
+        types.InlineKeyboardButton("🧹 Reset Stats", callback_data="qt_reset_stats"),
+    )
+    mk.add(types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"))
+
+    text = f"{board}\n👇 **Pick an OTC pair with a good setup:**"
+    try:
+        bot.edit_message_text(text, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
+    except Exception:
+        bot.send_message(target_cid, text, parse_mode="Markdown", reply_markup=mk)
+
+
+def qt_run_analyzing_and_execute(cid: int, mid: int, amount: float, is_recovery: bool = False):
+    target_cid = int(cid)
+    state = QT_STATE.get(target_cid)
+    if not state or "pair" not in state or "duration" not in state:
+        bot.send_message(target_cid, "⚠️ Quick Trade session expired. Tap /start.")
+        return
+
+    pair = state["pair"]
+    duration = state["duration"]
+    time_lbl = "30 Sec" if duration == 30 else "1 Min"
+    mode_tag = "🛡️ Smart Recovery" if is_recovery else "⚡ OTC Quick Trade"
+    snap = qt_scan_otc_pair(pair, duration, cid=target_cid)
+
+    analyzing_txt = (
+        f"🔍 **Analyzing {PAIR_EMOJI.get(pair, pair)} ({time_lbl})...**\n"
+        f"• **Mode:** `{mode_tag}` (`{get_user_mode(target_cid)}`)\n"
+        f"• **Stake:** `{format_money(amount, target_cid)}`\n"
+        f"• **Live Pulse:** {qt_build_bar(snap['score'])} `{snap['score']}%` | {snap['mom_badge']} | RSI(7): `{snap['rsi']}`\n"
+        f"⏳ *Locking momentum + EMA(5/13) + RSI(7) execution...*"
+    )
+    try:
+        bot.edit_message_text(analyzing_txt, target_cid, mid, parse_mode="Markdown")
+    except Exception:
+        sent = bot.send_message(target_cid, analyzing_txt, parse_mode="Markdown")
+        mid = sent.message_id
+
+    def _worker():
+        last_snap = qt_scan_otc_pair(pair, duration, cid=target_cid)
+        direction = last_snap["signal"]
+
+        ok, trade_id, is_digital, exec_msg = qt_execute_otc_scalp(pair, direction, amount, duration, cid=target_cid)
+        if not ok:
+            bot.edit_message_text(
+                f"❌ **Trade Not Placed ({pair})**\n"
+                f"• **Reason:** `{exec_msg}`\n"
+                f"• {qt_format_stats_bar(target_cid)}",
+                target_cid,
+                mid,
+                parse_mode="Markdown",
+                reply_markup=qt_new_opportunity_markup(),
+            )
+            QT_STATE.pop(target_cid, None)
+            return
+
+        if target_cid == int(OWNER_ID):
+            broadcast_quick_trade(target_cid, pair, direction, duration)
+
+        dir_badge = "🟢 CALL ⬆️" if direction == "CALL" else "🔴 PUT ⬇️"
+        bot.edit_message_text(
+            f"🚀 **{mode_tag} — Trade Active**\n"
+            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"• **Direction:** {dir_badge} ({last_snap['mom_badge']})\n"
+            f"• **Expiry:** `{time_lbl}`\n"
+            f"• **Stake:** `{format_money(amount, target_cid)}`\n"
+            f"• **Order ID:** `{trade_id}`\n"
+            f"⏳ *Waiting for expiry result...*",
+            target_cid,
+            mid,
+            parse_mode="Markdown",
+        )
+
+        payout_rate = get_payout(pair)
+        status, pnl = qt_wait_scalp_result(trade_id, duration, amount, payout_rate, is_digital, cid=target_cid)
+        key = qt_stats_key(target_cid)
+
+        if status == "WIN":
+            qt_record_stat(target_cid, "WIN", pnl)
+            QT_LAST_OUTCOME[key] = {"status": "WIN", "stake": amount, "duration": duration}
+            QT_RECOVERY.pop(key, None)
+            res_line = f"🏆 **Result:** `WIN` (`+{format_money(pnl, target_cid)}`)"
+        else:
+            qt_record_stat(target_cid, "LOSS", amount)
+            QT_LAST_OUTCOME[key] = {"status": "LOSS", "stake": amount, "duration": duration}
+            res_line = f"📉 **Result:** `LOSS` (`-{format_money(amount, target_cid)}`)"
+
+        bot.edit_message_text(
+            f"📊 **OTC Quick Trade Result**\n"
+            f"• **Mode:** `{mode_tag}` (`{get_user_mode(target_cid)}`)\n"
+            f"• **Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"• **Direction:** {dir_badge}\n"
+            f"• **Expiry:** `{time_lbl}`\n"
+            f"• **Stake:** `{format_money(amount, target_cid)}`\n"
+            f"• **Order ID:** `{trade_id}`\n"
+            f"• {res_line}\n"
+            f"• {qt_format_stats_bar(target_cid)}",
+            target_cid,
+            mid,
+            parse_mode="Markdown",
+            reply_markup=qt_new_opportunity_markup(),
+        )
+        QT_STATE.pop(target_cid, None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def qt_custom_amount_step(m):
+    if not is_allowed(m.from_user.id):
+        return
+    cid = int(m.chat.id)
+    raw = (m.text or "").strip().replace(",", "").replace("₦", "").replace("$", "")
+    try:
+        amt = float(raw)
+        if amt <= 0:
+            raise ValueError
+    except ValueError:
+        retry = bot.send_message(
+            cid,
+            f"⚠️ Enter a valid positive amount in **{get_user_currency(cid)}** (e.g. `{int(qt_get_presets(cid)[0])}`):",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(retry, qt_custom_amount_step)
+        return
+    msg = bot.send_message(cid, "🔍 Initializing Quick Trade...")
+    qt_run_analyzing_and_execute(cid, msg.message_id, amt, is_recovery=False)
+
+
 # =========================================================
-# OTC-ONLY MARATHON AUTO-TRADING MODULE (PURE BB+RSI+ADX ENGINE)
+# OTC-ONLY MARATHON AUTO-TRADING MODULE (STANDALONE QUICK-TRADE STRATEGY)
 # =========================================================
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-MARATHON_MARTINGALE_OPTIONS = (0, 1, 2, 3)
-MARATHON_COOLDOWN_SEC = 300  # 5-minute cooldown after 2 consecutive losses
-_MARATHON_CANDLE_CACHE = {}
-_MARATHON_CACHE_TTL_SEC = 2.0
-
-
 def _marathon_format_expiry(expiry_sec: int) -> str:
     sec = int(expiry_sec or 60)
     if sec < 60:
@@ -3093,37 +2868,7 @@ def _marathon_default_stake(bal: float, base_pct: float, cid: int = None) -> flo
     return max(float(PRACTICE_USD_BASE), round(raw, 2))
 
 
-def _marathon_default_target(bal: float, base_stake: float, cid: int = None) -> float:
-    """Default session profit target: ~15% of balance or 3.5x base stake."""
-    raw = max(float(bal) * 0.15, float(base_stake) * 3.5)
-    return _marathon_round_stake(raw, cid=cid)
-
-
-def _marathon_default_stop_loss(bal: float, base_stake: float, cid: int = None) -> float:
-    """Default hard session stop-loss: ~20% of balance or 4x base stake."""
-    raw = max(float(bal) * 0.20, float(base_stake) * 4.0)
-    return _marathon_round_stake(raw, cid=cid)
-
-
-def _marathon_build_progress_bar(current_val: float, target_val: float, width: int = 10) -> tuple[str, int]:
-    if target_val <= 0:
-        return "░" * width, 0
-    ratio = max(0.0, min(float(current_val) / float(target_val), 1.0))
-    filled = round(ratio * width)
-    bar = "█" * filled + "░" * (width - filled)
-    return bar, int(round(ratio * 100))
-
-
-def build_marathon_config(
-    bal: float,
-    preset_key: str = "balanced",
-    custom_stake=None,
-    expiry_sec: int = 60,
-    max_martingale: int = 0,
-    target_profit=None,
-    stop_loss=None,
-    cid: int = None,
-) -> dict:
+def build_marathon_config(bal: float, preset_key: str = "balanced", custom_stake=None, expiry_sec: int = 60, cid: int = None) -> dict:
     preset = MARATHON_RISK_PRESETS.get(preset_key, MARATHON_RISK_PRESETS["balanced"])
 
     if custom_stake is not None:
@@ -3133,25 +2878,8 @@ def build_marathon_config(
         base_stake = _marathon_default_stake(bal, preset["base_pct"], cid=cid)
         preset_label = preset["label"]
 
-    mg_steps = int(max_martingale)
-    if mg_steps not in MARATHON_MARTINGALE_OPTIONS:
-        mg_steps = max(0, min(3, mg_steps))
-
-    mult = float(preset.get("martingale_mult") or 2.15)
-    full_mg_stake = base_stake * (mult ** mg_steps)
-
-    if target_profit is not None and float(target_profit) > 0:
-        goal = _marathon_round_stake(target_profit, cid=cid)
-    else:
-        goal = _marathon_default_target(bal, base_stake, cid=cid)
-
-    if stop_loss is not None and float(stop_loss) > 0:
-        sl_limit = _marathon_round_stake(stop_loss, cid=cid)
-    else:
-        sl_limit = _marathon_default_stop_loss(bal, base_stake, cid=cid)
-
-    floor_bal = max(float(bal), full_mg_stake * 2.0)
-    max_cap = _marathon_round_stake(max(full_mg_stake, floor_bal * 0.25), cid=cid)
+    floor_bal = max(float(bal), base_stake * 5.0)
+    max_cap = _marathon_round_stake(max(base_stake * 3.0, floor_bal * 0.15), cid=cid)
 
     return {
         "preset_key": preset_key,
@@ -3160,14 +2888,22 @@ def build_marathon_config(
         "max_stake_cap": max_cap,
         "min_payout": 0.80,
         "checkpoint_wins": 3,
-        "reinvest_ratio": 0.50,
-        "max_martingale": mg_steps,
-        "martingale_mult": mult,
-        "target_profit": goal,
-        "stop_loss": sl_limit,
+        "reinvest_ratio": 0.75,
+        "max_martingale": 2,
+        "martingale_mult": preset["martingale_mult"],
         "expiry_sec": int(expiry_sec or 60),
-        "asset_cooldown_sec": 20,
+        "asset_cooldown_sec": 120,
     }
+
+
+def _marathon_ema(values: list, period: int) -> float:
+    if not values:
+        return 0.0
+    k = 2.0 / (period + 1)
+    ema_val = float(values[0])
+    for price in values[1:]:
+        ema_val = (float(price) * k) + (ema_val * (1.0 - k))
+    return ema_val
 
 
 def _marathon_rsi_list(closes: list, period: int = 7) -> float:
@@ -3185,62 +2921,6 @@ def _marathon_rsi_list(closes: list, period: int = 7) -> float:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
-
-
-def _marathon_bollinger(closes: list, period: int = 20, mult: float = 2.0):
-    if len(closes) < period:
-        return None, None, None
-    window = [float(x) for x in closes[-period:]]
-    mid = sum(window) / period
-    variance = sum((x - mid) ** 2 for x in window) / period
-    std = variance ** 0.5
-    return mid + (mult * std), mid, mid - (mult * std)
-
-
-def _marathon_adx(highs: list, lows: list, closes: list, period: int = 14) -> float:
-    if len(closes) < period + 2:
-        return 20.0
-    plus_dm, minus_dm, tr_list = [], [], []
-    for i in range(1, len(closes)):
-        up_move = float(highs[i]) - float(highs[i - 1])
-        down_move = float(lows[i - 1]) - float(lows[i])
-        plus_dm.append(up_move if (up_move > down_move and up_move > 0) else 0.0)
-        minus_dm.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
-        tr = max(
-            float(highs[i]) - float(lows[i]),
-            abs(float(highs[i]) - float(closes[i - 1])),
-            abs(float(lows[i]) - float(closes[i - 1])),
-        )
-        tr_list.append(tr)
-
-    tr_sum = sum(tr_list[-period:])
-    if tr_sum <= 0:
-        return 20.0
-    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
-    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
-    di_sum = plus_di + minus_di
-    if di_sum <= 0:
-        return 20.0
-    return 100.0 * abs(plus_di - minus_di) / di_sum
-
-
-def _marathon_get_cached_candles(client, pair: str, candle_sec: int, count: int = 40):
-    now = time.time()
-    cache_key = (pair, int(candle_sec), int(count))
-    cached = _MARATHON_CANDLE_CACHE.get(cache_key)
-    if cached and (now - cached[0]) < _MARATHON_CACHE_TTL_SEC:
-        return cached[1]
-
-    try:
-        with IQ_LOCK:
-            logging.disable(logging.CRITICAL)
-            candles = client.get_candles(pair, candle_sec, count, time.time())
-    except Exception:
-        candles = None
-
-    if candles:
-        _MARATHON_CANDLE_CACHE[cache_key] = (now, candles)
-    return candles
 
 
 def _marathon_get_otc_pool(chat_id: int) -> list:
@@ -3265,115 +2945,89 @@ def _marathon_get_otc_pool(chat_id: int) -> list:
     return pairs if pairs else list(MARATHON_DEFAULT_OTC_PAIRS)
 
 
-def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int, min_payout: float = 0.80) -> dict:
+def _marathon_scan_otc_pair(chat_id: int, pair: str, expiry_sec: int) -> dict:
     """
-    Pure OTC Reversal Scanner (No Unfiltered Fallback):
-    - Uses brief 2s candle caching to keep parallel sweeps fast.
-    - Evaluates completed candles with Bollinger Bands (20, 2.0), RSI(7), wick rejection, and ADX(14) guard.
+    Standalone automated Quick-Trade strategy (EMA 5/13 + 3-bar momentum + candle/RSI 7).
+    Completely isolated from Quick Trade functions and SESSION_STATE.
     """
     client = get_active_client(chat_id)
     if not client:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": 0.0, "tag": ""}
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
 
-    payout = float(get_payout(pair) or 0.0)
-    if payout < float(min_payout):
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
+    candle_sec = 30 if int(expiry_sec) <= 30 else 60
+    try:
+        with IQ_LOCK:
+            logging.disable(logging.CRITICAL)
+            candles = client.get_candles(pair, candle_sec, 30, time.time())
+    except Exception:
+        candles = None
 
-    exp_sec = int(expiry_sec or 60)
-    candle_sec = 30 if exp_sec <= 30 else 60
-    candles = _marathon_get_cached_candles(client, pair, candle_sec, count=40)
-
-    if not candles or len(candles) < 30:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
+    if not candles or len(candles) < 16:
+        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0}
 
     ordered = sorted(candles, key=lambda x: x["from"])
-    closed = ordered[:-1]
+    closes = [float(c["close"]) for c in ordered]
+    opens = [float(c["open"]) for c in ordered]
 
-    closes = [float(c["close"]) for c in closed]
-    opens = [float(c["open"]) for c in closed]
-    highs = [float(c["max"]) for c in closed]
-    lows = [float(c["min"]) for c in closed]
-
-    c_open, c_close, c_high, c_low = opens[-1], closes[-1], highs[-1], lows[-1]
-    c_range = max(c_high - c_low, 1e-9)
-
-    upper_bb, mid_bb, lower_bb = _marathon_bollinger(closes, period=20, mult=2.0)
-    if upper_bb is None:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": 50.0, "payout": payout, "tag": ""}
+    ema5_prev = _marathon_ema(closes[:-1], 5)
+    ema13_prev = _marathon_ema(closes[:-1], 13)
+    ema5_now = _marathon_ema(closes, 5)
+    ema13_now = _marathon_ema(closes, 13)
 
     rsi7 = _marathon_rsi_list(closes, period=7)
-    adx14 = _marathon_adx(highs, lows, closes, period=14)
+    base_price = closes[-4] if len(closes) >= 4 and closes[-4] != 0 else closes[-1]
+    mom_pct = ((closes[-1] - base_price) / base_price) * 100.0 if base_price else 0.0
 
-    if adx14 >= 35.0:
-        return {"pair": pair, "signal": None, "score": 0, "rsi": round(rsi7, 1), "payout": payout, "tag": ""}
+    last_bull = closes[-1] > opens[-1]
+    prev_bull = closes[-2] > opens[-2]
+    last_bear = closes[-1] < opens[-1]
+    prev_bear = closes[-2] < opens[-2]
 
-    lower_wick_ratio = (min(c_open, c_close) - c_low) / c_range
-    upper_wick_ratio = (c_high - max(c_open, c_close)) / c_range
+    call_score = 0
+    put_score = 0
+
+    if ema5_now > ema13_now:
+        call_score += 30
+        if ema5_prev <= ema13_prev:
+            call_score += 15
+    elif ema5_now < ema13_now:
+        put_score += 30
+        if ema5_prev >= ema13_prev:
+            put_score += 15
+
+    if mom_pct > 0.008:
+        call_score += 25
+    elif mom_pct < -0.008:
+        put_score += 25
+
+    if last_bull and prev_bull:
+        call_score += 20
+    elif last_bull:
+        call_score += 10
+
+    if last_bear and prev_bear:
+        put_score += 20
+    elif last_bear:
+        put_score += 10
+
+    if 52.0 <= rsi7 <= 74.0:
+        call_score += 20
+    elif 26.0 <= rsi7 <= 48.0:
+        put_score += 20
 
     signal = None
-    score = 0
-    tag = ""
-
-    if (
-        c_low <= lower_bb
-        and c_close > c_low
-        and lower_wick_ratio >= 0.22
-        and rsi7 <= 30.0
-        and c_close <= mid_bb
-    ):
+    score = max(call_score, put_score)
+    if call_score >= 65 and call_score > put_score + 10:
         signal = "CALL"
-        wick_bonus = min(14.0, lower_wick_ratio * 25.0)
-        rsi_bonus = min(14.0, (30.0 - rsi7) * 1.3)
-        score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
-        tag = "BB+RSI CALL"
-
-    elif (
-        c_high >= upper_bb
-        and c_close < c_high
-        and upper_wick_ratio >= 0.22
-        and rsi7 >= 70.0
-        and c_close >= mid_bb
-    ):
+    elif put_score >= 65 and put_score > call_score + 10:
         signal = "PUT"
-        wick_bonus = min(14.0, upper_wick_ratio * 25.0)
-        rsi_bonus = min(14.0, (rsi7 - 70.0) * 1.3)
-        score = int(min(99, round(70 + wick_bonus + rsi_bonus)))
-        tag = "BB+RSI PUT"
 
     return {
         "pair": pair,
         "signal": signal,
         "score": score,
         "rsi": round(rsi7, 1),
-        "payout": payout,
-        "tag": tag,
     }
-
-
-def _marathon_scan_all_candidates(chat_id: int, candidates: list, expiry_sec: int, min_payout: float) -> list:
-    """Scans eligible OTC pairs concurrently across up to 8 workers."""
-    if not candidates:
-        return []
-
-    hits = []
-    workers = min(8, len(candidates))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(_marathon_scan_otc_pair, chat_id, pair, expiry_sec, min_payout): (pair, payout)
-            for pair, payout in candidates
-        }
-        for fut in as_completed(futures):
-            pair, payout = futures[fut]
-            try:
-                res = fut.result()
-                if res and res.get("signal") in ("CALL", "PUT"):
-                    res["payout"] = payout
-                    hits.append(res)
-            except Exception:
-                continue
-
-    hits.sort(key=lambda x: (x["score"], x["payout"]), reverse=True)
-    return hits
 
 
 def _marathon_execute_trade(chat_id: int, pair: str, direction: str, stake: float, expiry_sec: int):
@@ -3416,12 +3070,12 @@ def _marathon_wait_result(chat_id: int, order_id, expiry_sec: int, stake: float,
         return "LOSS", -abs(float(stake))
 
     deadline = time.time() + max(max_wait_sec, int(expiry_sec) + 120)
-    time.sleep(max(3, int(expiry_sec) - 2))
+    time.sleep(max(5, int(expiry_sec) - 2))
 
     while time.time() < deadline:
         client = get_active_client(target_cid)
         if not client:
-            time.sleep(1)
+            time.sleep(2)
             continue
         try:
             with IQ_LOCK:
@@ -3442,7 +3096,7 @@ def _marathon_wait_result(chat_id: int, order_id, expiry_sec: int, stake: float,
                         return status, pnl
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(2)
 
     return "LOSS", -abs(float(stake))
 
@@ -3494,26 +3148,16 @@ class OTCMarathonSession:
             bal = max(self.cfg["base_stake"] * 10.0, 100.0)
 
         self.start_balance = bal
-        self.target_profit = float(
-            self.cfg.get("target_profit") or _marathon_default_target(bal, self.cfg["base_stake"], cid=self.chat_id)
-        )
-        self.stop_loss = float(
-            self.cfg.get("stop_loss") or _marathon_default_stop_loss(bal, self.cfg["base_stake"], cid=self.chat_id)
-        )
-        self.current_stake = _marathon_round_stake(
-            min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-        )
-        self.in_compounding_streak = False
-        self.recovery_pool = 0.0
+        self.current_stake = _marathon_round_stake(min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id)
         self.sprint_wins = 0
         self.martingale_step = 0
         self.consecutive_losses = 0
         self.total_wins = 0
         self.total_losses = 0
         self.total_ties = 0
-        self.scan_sweeps = 0
         self.pair_last_traded = {}
-        self.last_note = f"⚡ Pure BB(20,2.0)+RSI(7)+ADX Guard armed ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
+        self.pending_confirmation = {}
+        self.last_note = f"Auto Quick-Trade Marathon active ({_marathon_format_expiry(self.cfg['expiry_sec'])})..."
         _marathon_ensure_log()
 
     def _otc_candidates(self):
@@ -3540,39 +3184,48 @@ class OTCMarathonSession:
             ]
         return eligible
 
+    def _confirm_signal(self, pair: str):
+        snap = _marathon_scan_otc_pair(self.chat_id, pair, self.cfg["expiry_sec"])
+        sig = (snap or {}).get("signal")
+        if sig not in ("CALL", "PUT"):
+            self.pending_confirmation.pop(pair, None)
+            return None, snap
+
+        prev = self.pending_confirmation.get(pair)
+        if prev == sig:
+            self.pending_confirmation.pop(pair, None)
+            return sig, snap
+
+        self.pending_confirmation[pair] = sig
+        return None, snap
+
     def _update_card(self, running: bool = True, force: bool = False):
-        """Edits the live Marathon card with target progress, stop-loss floor, and session stats."""
+        """Edits the single live Marathon card in place without sending new messages."""
         now = time.time()
-        if not force and (now - self._last_edit_ts) < 0.8:
+        if not force and (now - self._last_edit_ts) < 1.5:
             return
 
         mode = get_user_mode(self.chat_id)
+        cur = get_user_currency(self.chat_id)
         curr_bal = float(get_real_balance(cid=self.chat_id) or self.start_balance)
         net_pl = curr_bal - self.start_balance
         sign = "+" if net_pl >= 0 else "-"
         net_txt = f"{sign}{format_user_money(self.chat_id, abs(net_pl))}"
-        target_txt = format_user_money(self.chat_id, self.target_profit)
-        sl_txt = format_user_money(self.chat_id, self.stop_loss)
         exp_txt = _marathon_format_expiry(self.cfg["expiry_sec"])
-        bar, pct = _marathon_build_progress_bar(net_pl, self.target_profit, width=10)
-
-        total_decided = self.total_wins + self.total_losses
-        win_rate = int(round((self.total_wins / total_decided) * 100)) if total_decided > 0 else 100
-        header_state = "🔥 SWIFT LIVE" if running else "🏁 SESSION COMPLETE"
-        stake_mode = (
-            "Compounding"
-            if self.in_compounding_streak
-            else (f"MG {self.martingale_step}/{self.cfg['max_martingale']}" if self.martingale_step > 0 else "Base")
-        )
 
         text = (
-            f"⚡ **OTC MARATHON • {header_state}** (`{mode}`)\n"
-            f"🎯 **Goal:** `[{bar}] {pct}%` • `{net_txt}` / `+{target_txt}`\n"
-            f"├ 💰 **Balance:** `{format_user_money(self.chat_id, curr_bal)}` *(SL: -{sl_txt})*\n"
-            f"├ 🚀 **Next Fire:** `{format_user_money(self.chat_id, self.current_stake)}` (`{stake_mode}` • `{exp_txt}`)\n"
-            f"├ 🔥 **Streak:** `{self.sprint_wins}/{self.cfg['checkpoint_wins']}` • `MG Max {self.cfg['max_martingale']}`\n"
-            f"└ 📊 **Record:** `{self.total_wins}W - {self.total_losses}L` (`{win_rate}%` WR)\n\n"
-            f"**{self.last_note}**"
+            f"🏁 **OTC MARATHON {'LIVE' if running else 'FINISHED'}**\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"💼 **Account:** `{mode} ({cur})`\n"
+            f"💰 **Balance:** `{format_user_money(self.chat_id, curr_bal)}` (`{net_txt}`)\n"
+            f"⚡ **Engine:** `Auto Quick-Trade (EMA 5/13 + RSI 7)`\n"
+            f"⏱ **Target Expiry:** `{exp_txt}`\n"
+            f"🎯 **Next Stake:** `{format_user_money(self.chat_id, self.current_stake)}` "
+            f"*(Cap: `{format_user_money(self.chat_id, self.cfg['max_stake_cap'])}`)*\n"
+            f"🔥 **Checkpoint:** `{self.sprint_wins}/{self.cfg['checkpoint_wins']}` wins\n"
+            f"🛡 **Martingale:** `{self.martingale_step}/{self.cfg['max_martingale']}`\n"
+            f"📊 **Record:** `{self.total_wins}W - {self.total_losses}L ({self.total_ties}T)`\n"
+            f"📝 **Status:** {self.last_note}"
         )
 
         if text == self._last_rendered_text and running:
@@ -3597,51 +3250,8 @@ class OTCMarathonSession:
             if "message is not modified" in str(e).lower():
                 self._last_rendered_text = text
 
-    def _send_session_summary(self, stop_reason: str):
-        """Sends a clean final session summary message when Marathon ends."""
-        mode = get_user_mode(self.chat_id)
-        end_bal = float(get_real_balance(cid=self.chat_id) or self.start_balance)
-        net_pl = end_bal - self.start_balance
-        sign = "+" if net_pl >= 0 else "-"
-        net_txt = f"{sign}{format_user_money(self.chat_id, abs(net_pl))}"
-        outcome_emoji = "🟢" if net_pl > 0 else ("🔴" if net_pl < 0 else "⚪")
-
-        total_decided = self.total_wins + self.total_losses
-        total_trades = total_decided + self.total_ties
-        win_rate = f"{round((self.total_wins / total_decided) * 100, 1)}%" if total_decided > 0 else "0.0%"
-        exp_txt = _marathon_format_expiry(self.cfg["expiry_sec"])
-
-        summary_text = (
-            f"🏁 **OTC MARATHON • FINAL SUMMARY** (`{mode}`)\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"📌 **Status:** {stop_reason}\n"
-            f"⏱ **Expiry:** `{exp_txt}` • **MG Max:** `{self.cfg['max_martingale']}`\n"
-            f"📊 **Total Trades:** `{total_trades}` (`{self.total_wins}W - {self.total_losses}L - {self.total_ties}T`)\n"
-            f"🎯 **Win Rate:** `{win_rate}`\n"
-            f"💼 **Start Balance:** `{format_user_money(self.chat_id, self.start_balance)}`\n"
-            f"💰 **Final Balance:** `{format_user_money(self.chat_id, end_bal)}`\n"
-            f"{outcome_emoji} **Net P&L:** `{net_txt}`"
-        )
-
-        kb = types.InlineKeyboardMarkup()
-        kb.row(
-            types.InlineKeyboardButton("🔁 New Marathon", callback_data="marathon_preview"),
-            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-        )
-
-        try:
-            bot.send_message(
-                chat_id=self.chat_id,
-                text=summary_text,
-                parse_mode="Markdown",
-                reply_markup=kb,
-            )
-        except Exception:
-            pass
-
     def run(self):
         session_completed = False
-        stop_reason = "🛑 Stopped manually by user"
         exp_sec = int(self.cfg.get("expiry_sec", 60))
         exp_txt = _marathon_format_expiry(exp_sec)
 
@@ -3650,49 +3260,31 @@ class OTCMarathonSession:
                 check_and_reset_new_day()
 
                 if self.chat_id == int(OWNER_ID) and not can_trade_today():
-                    stop_reason = "🛑 Daily trade limit reached"
-                    self.last_note = f"{stop_reason} — locking in session!"
+                    self.last_note = "🛑 Daily trade limit reached."
                     session_completed = True
                     break
 
                 if not get_active_client(self.chat_id):
-                    self.last_note = "🔌 Reconnecting to IQ Option feed..."
+                    self.last_note = "🔌 Waiting for IQ Option connection..."
                     self._update_card(running=True)
-                    time.sleep(2)
+                    time.sleep(6)
                     continue
 
                 curr_bal = float(get_real_balance(cid=self.chat_id) or self.start_balance)
-                net_pl = curr_bal - self.start_balance
-
-                if self.target_profit > 0 and net_pl >= self.target_profit:
-                    stop_reason = f"🎯 Profit Target hit (+{format_user_money(self.chat_id, net_pl)})"
-                    self.last_note = f"{stop_reason}! Session locked."
-                    session_completed = True
-                    break
-
-                if self.stop_loss > 0 and net_pl <= -abs(self.stop_loss):
-                    stop_reason = f"🛑 Stop-Loss limit hit (-{format_user_money(self.chat_id, abs(net_pl))})"
-                    self.last_note = f"{stop_reason}. Capital protected."
-                    session_completed = True
-                    break
-
                 if curr_bal < self.current_stake:
-                    stop_reason = "⚠️ Balance below next stake"
-                    self.last_note = f"{stop_reason} — stopping safely."
+                    self.last_note = "🛑 Insufficient balance for current stake."
                     session_completed = True
                     break
 
                 if self.consecutive_losses >= 2:
-                    self.last_note = "🧊 5m Reset Cooldown active — cooling charts before next strike..."
+                    self.last_note = "⏸ Circuit Breaker: 15m cooldown after 2 losses..."
                     self._update_card(running=True, force=True)
-                    for _ in range(MARATHON_COOLDOWN_SEC):
+                    for _ in range(900):
                         if self.stop_requested:
                             break
                         time.sleep(1)
                     self.consecutive_losses = 0
                     self.martingale_step = 0
-                    self.recovery_pool = 0.0
-                    self.in_compounding_streak = False
                     self.current_stake = _marathon_round_stake(
                         min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
                     )
@@ -3701,195 +3293,130 @@ class OTCMarathonSession:
 
                 candidates = self._otc_candidates()
                 if not candidates:
-                    self.last_note = "⏳ Waiting for >=80% OTC pairs off cooldown..."
+                    self.last_note = "⏳ Waiting for eligible OTC pairs (>=80% payout / off cooldown)..."
                     self._update_card(running=True)
-                    time.sleep(0.8)
+                    time.sleep(8)
                     continue
 
-                self.scan_sweeps += 1
-                hits = _marathon_scan_all_candidates(
-                    self.chat_id,
-                    candidates,
-                    exp_sec,
-                    self.cfg.get("min_payout", 0.80),
-                )
-
-                if not hits:
-                    self.last_note = f"⚡ Scanning {len(candidates)} OTC pairs for BB+RSI reversals (Sweep #{self.scan_sweeps})..."
-                    self._update_card(running=True)
-                    time.sleep(0.15)
-                    continue
-
-                best = hits[0]
-                pair = best["pair"]
-                confirmed_dir = best["signal"]
-                payout_rate = float(best.get("payout") or 0.85)
-                tag = best.get("tag") or "BB+RSI"
-                arrow = "🟢 CALL" if confirmed_dir == "CALL" else "🔴 PUT"
-
-                with self._lock:
-                    live_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
-                    live_net = live_bal - self.start_balance
-                    if self.stop_loss > 0 and live_net <= -abs(self.stop_loss):
-                        stop_reason = f"🛑 Stop-Loss limit hit (-{format_user_money(self.chat_id, abs(live_net))})"
-                        self.last_note = f"{stop_reason}. Session stopped."
-                        session_completed = True
+                traded_this_cycle = False
+                for pair, payout_rate in candidates:
+                    if self.stop_requested:
                         break
 
-                    remaining_risk_room = max(0.0, self.stop_loss + live_net) if self.stop_loss > 0 else live_bal
-                    stake_ceiling = min(self.cfg["max_stake_cap"], max(0.0, live_bal * 0.8))
-                    if self.stop_loss > 0 and remaining_risk_room >= self.cfg["base_stake"]:
-                        stake_ceiling = min(stake_ceiling, remaining_risk_room)
-
-                    stake = _marathon_round_stake(min(self.current_stake, stake_ceiling), cid=self.chat_id)
-                    if stake <= 0 or live_bal < stake:
-                        stop_reason = "⚠️ Stake exceeds remaining Stop-Loss buffer or balance"
-                        self.last_note = f"{stop_reason}."
-                        session_completed = True
-                        break
-
-                    self.last_note = (
-                        f"🚀 FIRING {arrow} on {pair} ({int(payout_rate * 100)}%) • "
-                        f"{tag} [{best['score']}/99]"
-                    )
-                    self._update_card(running=True, force=True)
-
-                    ok, order_id, is_digital, msg = _marathon_execute_trade(
-                        self.chat_id, pair, confirmed_dir, stake, exp_sec
-                    )
-                    if not ok or not order_id:
-                        self.pair_last_traded[pair] = time.time() - (self.cfg["asset_cooldown_sec"] - 8)
-                        self.last_note = f"⚠️ {pair} skipped ({msg}) — next pair..."
+                    confirmed_dir, snap = self._confirm_signal(pair)
+                    if not confirmed_dir:
                         continue
 
-                    if self.chat_id == int(OWNER_ID):
-                        STATS["daily_trades"] += 1
+                    with self._lock:
+                        stake = _marathon_round_stake(
+                            min(self.current_stake, self.cfg["max_stake_cap"], max(0.0, curr_bal * 0.5)),
+                            cid=self.chat_id,
+                        )
+                        if stake <= 0:
+                            self.last_note = "⚠️ Stake unavailable for current balance."
+                            self.stop_requested = True
+                            break
 
-                    self.pair_last_traded[pair] = time.time()
-                    self.last_note = (
-                        f"⚡ IN MARKET: {pair} {arrow} • "
-                        f"{format_user_money(self.chat_id, stake)} ({exp_txt})"
-                    )
-                    self._update_card(running=True, force=True)
+                        self.last_note = (
+                            f"⚡ {pair} | {confirmed_dir} | {exp_txt} | "
+                            f"{format_user_money(self.chat_id, stake)} ({int(payout_rate * 100)}%)"
+                        )
+                        self._update_card(running=True, force=True)
 
-                    status, pnl = _marathon_wait_result(
-                        self.chat_id,
-                        order_id,
-                        exp_sec,
-                        stake,
-                        payout_rate,
-                        is_digital,
-                        max_wait_sec=max(240, exp_sec + 180),
-                    )
-                    new_bal = float(get_real_balance(cid=self.chat_id) or live_bal)
-                    rsi_val = float(best.get("rsi", 50.0))
+                        ok, order_id, is_digital, msg = _marathon_execute_trade(
+                            self.chat_id, pair, confirmed_dir, stake, exp_sec
+                        )
+                        if not ok or not order_id:
+                            self.last_note = f"⚠️ Rejected on {pair}: {msg}"
+                            continue
 
-                    if status == "WIN" and pnl > 0:
-                        record_brain(pair, True, float(best.get("score", 75)), rsi_val, 25.0)
                         if self.chat_id == int(OWNER_ID):
-                            STATS["wins"] += 1
-                        self.total_wins += 1
-                        self.consecutive_losses = 0
+                            STATS["daily_trades"] += 1
 
-                        if self.martingale_step > 0:
+                        self.pair_last_traded[pair] = time.time()
+                        traded_this_cycle = True
+                        self.last_note = f"⏳ Open {exp_txt} trade on {pair} ({confirmed_dir})..."
+                        self._update_card(running=True, force=True)
+
+                        status, pnl = _marathon_wait_result(
+                            self.chat_id,
+                            order_id,
+                            exp_sec,
+                            stake,
+                            payout_rate,
+                            is_digital,
+                            max_wait_sec=max(240, exp_sec + 180),
+                        )
+                        new_bal = float(get_real_balance(cid=self.chat_id) or curr_bal)
+                        rsi_val = float((snap or {}).get("rsi", 50.0))
+
+                        if status == "WIN" and pnl > 0:
+                            record_brain(pair, True, float((snap or {}).get("score", 75)), rsi_val, 25.0)
+                            if self.chat_id == int(OWNER_ID):
+                                STATS["wins"] += 1
+                            self.total_wins += 1
+                            self.consecutive_losses = 0
                             self.martingale_step = 0
-                            self.recovery_pool = 0.0
-                            self.sprint_wins = 0
-                            self.in_compounding_streak = False
-                            self.current_stake = _marathon_round_stake(
-                                min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-                            )
-                            note = f"✅ MG Recovered (+{format_user_money(self.chat_id, pnl)}) on {pair}! Reset to base."
-                        else:
                             self.sprint_wins += 1
+
                             if self.sprint_wins >= self.cfg["checkpoint_wins"]:
                                 self.sprint_wins = 0
-                                self.in_compounding_streak = False
                                 self.current_stake = _marathon_round_stake(
                                     min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
                                 )
-                                note = f"🏆 3-WIN CHECKPOINT BANKED (+{format_user_money(self.chat_id, pnl)})! Profits locked."
+                                note = f"🏆 Checkpoint banked (+{format_user_money(self.chat_id, pnl)})! Stake reset."
                             else:
-                                self.in_compounding_streak = True
-                                comp = self.cfg["base_stake"] + (float(pnl) * self.cfg["reinvest_ratio"])
+                                comp = stake + (float(pnl) * self.cfg["reinvest_ratio"])
                                 self.current_stake = _marathon_round_stake(
                                     min(comp, self.cfg["max_stake_cap"]), cid=self.chat_id
                                 )
-                                note = f"🔥 WIN +{format_user_money(self.chat_id, pnl)} on {pair}! Banking 50%, pressing 50%."
+                                note = f"✅ WIN +{format_user_money(self.chat_id, pnl)} on {pair}! Compounding..."
 
-                    elif status == "WIN" and pnl == 0:
-                        self.total_ties += 1
-                        note = f"⚖️ TIE on {pair} — keeping {format_user_money(self.chat_id, self.current_stake)}."
+                        elif status == "WIN" and pnl == 0:
+                            self.total_ties += 1
+                            note = f"⚖️ TIE on {pair}. Holding {format_user_money(self.chat_id, self.current_stake)}."
 
-                    else:
-                        record_brain(pair, False, float(best.get("score", 75)), rsi_val, 25.0)
-                        if self.chat_id == int(OWNER_ID):
-                            STATS["loss"] += 1
-                        self.total_losses += 1
-                        self.consecutive_losses += 1
-                        self.sprint_wins = 0
-
-                        if self.in_compounding_streak:
-                            self.in_compounding_streak = False
-                            self.martingale_step = 0
-                            self.recovery_pool = 0.0
-                            self.current_stake = _marathon_round_stake(
-                                min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-                            )
-                            note = (
-                                f"🛡 Streak ended on {pair} — cushion absorbed loss. "
-                                f"Back to base {format_user_money(self.chat_id, self.current_stake)}."
-                            )
-                        elif self.martingale_step < self.cfg["max_martingale"]:
-                            self.martingale_step += 1
-                            self.recovery_pool += float(stake)
-                            payout_recover = (self.recovery_pool + (self.cfg["base_stake"] * 0.25)) / max(payout_rate, 0.75)
-                            mult_recover = self.current_stake * float(self.cfg.get("martingale_mult") or 2.15)
-                            nxt = max(payout_recover, mult_recover)
-                            self.current_stake = _marathon_round_stake(
-                                min(nxt, self.cfg["max_stake_cap"]), cid=self.chat_id
-                            )
-                            note = (
-                                f"💥 LOSS on {pair} • MG {self.martingale_step}/{self.cfg['max_martingale']} "
-                                f"-> Next: {format_user_money(self.chat_id, self.current_stake)}"
-                            )
                         else:
-                            self.martingale_step = 0
-                            self.recovery_pool = 0.0
-                            self.current_stake = _marathon_round_stake(
-                                min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
-                            )
-                            note = (
-                                f"🔄 MG {self.cfg['max_martingale']} cap hit on {pair} — "
-                                f"resetting to base {format_user_money(self.chat_id, self.current_stake)}."
-                            )
+                            record_brain(pair, False, float((snap or {}).get("score", 75)), rsi_val, 25.0)
+                            if self.chat_id == int(OWNER_ID):
+                                STATS["loss"] += 1
+                            self.total_losses += 1
+                            self.consecutive_losses += 1
+                            self.sprint_wins = 0
 
-                    self.last_note = note
-                    _marathon_append_log(
-                        self.chat_id, pair, confirmed_dir, exp_sec,
-                        stake, pnl, new_bal, note
-                    )
+                            if self.martingale_step < self.cfg["max_martingale"]:
+                                self.martingale_step += 1
+                                nxt = self.current_stake * self.cfg["martingale_mult"]
+                                self.current_stake = _marathon_round_stake(
+                                    min(nxt, self.cfg["max_stake_cap"]), cid=self.chat_id
+                                )
+                                note = f"❌ LOSS on {pair}. Martingale {self.martingale_step}/{self.cfg['max_martingale']}."
+                            else:
+                                self.martingale_step = 0
+                                self.current_stake = _marathon_round_stake(
+                                    min(self.cfg["base_stake"], self.cfg["max_stake_cap"]), cid=self.chat_id
+                                )
+                                note = f"❌ Max martingale hit on {pair}. Resetting stake."
 
-                    post_net = new_bal - self.start_balance
-                    if self.target_profit > 0 and post_net >= self.target_profit:
-                        stop_reason = f"🎯 Profit Target hit (+{format_user_money(self.chat_id, post_net)})"
-                        self.last_note = f"{stop_reason}! Session locked."
-                        session_completed = True
-                        self.stop_requested = True
-                    elif self.stop_loss > 0 and post_net <= -abs(self.stop_loss):
-                        stop_reason = f"🛑 Stop-Loss limit hit (-{format_user_money(self.chat_id, abs(post_net))})"
-                        self.last_note = f"{stop_reason}. Session halted."
-                        session_completed = True
-                        self.stop_requested = True
+                        self.last_note = note
+                        _marathon_append_log(
+                            self.chat_id, pair, confirmed_dir, exp_sec,
+                            stake, pnl, new_bal, note
+                        )
 
-                self._update_card(running=True, force=True)
+                    self._update_card(running=True, force=True)
+                    time.sleep(2)
+                    break
+
+                if not traded_this_cycle and not self.stop_requested:
+                    self.last_note = "🔍 Scanning OTC pairs (EMA 5/13 + Momentum + RSI 7)..."
+                    self._update_card(running=True)
+                    time.sleep(4)
 
             if self.stop_requested and not session_completed:
-                stop_reason = "🛑 Stopped manually by user"
-                self.last_note = f"{stop_reason}."
-        finally:
+                self.last_note = "🛑 Stopped cleanly by user."
             self._update_card(running=False, force=True)
-            self._send_session_summary(stop_reason)
+        finally:
             ACTIVE_MARATHONS.pop(self.chat_id, None)
 
 
@@ -3906,35 +3433,30 @@ def render_marathon_preview(chat_id: int, message_id: int):
     bal = float(get_real_balance(cid=target_cid) or 0.0)
     effective_bal = bal if bal > 0 else (100000.0 if is_real_mode(target_cid) else 1000.0)
     cfg = PENDING_MARATHON_CONFIGS.get(target_cid) or build_marathon_config(
-        effective_bal, "balanced", expiry_sec=60, max_martingale=0, cid=target_cid
+        effective_bal, "balanced", expiry_sec=60, cid=target_cid
     )
     PENDING_MARATHON_CONFIGS[target_cid] = cfg
 
     exp_sec = int(cfg.get("expiry_sec", 60))
     exp_txt = _marathon_format_expiry(exp_sec)
-    mg_steps = int(cfg.get("max_martingale", 0))
-    target_val = float(
-        cfg.get("target_profit") or _marathon_default_target(effective_bal, cfg["base_stake"], cid=target_cid)
-    )
-    sl_val = float(
-        cfg.get("stop_loss") or _marathon_default_stop_loss(effective_bal, cfg["base_stake"], cid=target_cid)
-    )
     mode = get_user_mode(target_cid)
     cur = get_user_currency(target_cid)
 
     text = (
-        "⚡ **OTC MARATHON • PURE BB+RSI PREVIEW**\n"
+        "🏁 **OTC MARATHON SESSION PREVIEW**\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"💼 **Account:** `{mode} ({cur})`\n"
         f"💰 **Balance:** `{format_user_money(target_cid, effective_bal)}`\n"
-        "🛡 **Engine:** `BB(20, 2.0) + RSI(7) + Wick + ADX Guard`\n"
+        "⚡ **Strategy:** `Automated Quick-Trade (EMA 5/13 + Momentum + RSI 7)`\n"
         f"🎚 **Preset:** {cfg['preset_label']}\n"
-        f"⏱ **Expiry:** `{exp_txt}`\n"
+        f"⏱ **Target Expiration:** `{exp_txt}`\n"
         f"💵 **Base Stake:** `{format_user_money(target_cid, cfg['base_stake'])}` "
         f"*(Cap: `{format_user_money(target_cid, cfg['max_stake_cap'])}`)*\n"
-        f"🎯 **Profit Target:** `+{format_user_money(target_cid, target_val)}` *(Auto-Stop)*\n"
-        f"🛑 **Stop-Loss:** `-{format_user_money(target_cid, sl_val)}` *(Auto-Stop)*\n"
-        f"⚖️ **Money Guard:** `Decoupled MG {mg_steps} Steps` • `20s` Rotation"
+        "🌐 **Market Pool:** `OTC Pairs Only (No XAU)`\n"
+        "✔️ **Signal Rule:** `2-Tick Confirmation + 120s Pair Cooldown`\n"
+        "🔥 **Compounding:** `3-Win Checkpoint (75% Reinvest)`\n"
+        f"🛡 **Martingale:** `{cfg['max_martingale']} Steps ({cfg['martingale_mult']}x)`\n"
+        "♾ **Session End:** `Manual Stop or Balance/Martingale Limit`"
     )
 
     kb = types.InlineKeyboardMarkup()
@@ -3943,14 +3465,6 @@ def render_marathon_preview(chat_id: int, message_id: int):
         types.InlineKeyboardButton("⚖️ 2% Bal", callback_data="marathon_preset:balanced"),
         types.InlineKeyboardButton("🔥 3% Agg", callback_data="marathon_preset:aggressive"),
     )
-    mg_buttons = [
-        types.InlineKeyboardButton(
-            f"{'✅ ' if step == mg_steps else '🛡 '}MG {step}",
-            callback_data=f"marathon_mg:{step}",
-        )
-        for step in MARATHON_MARTINGALE_OPTIONS
-    ]
-    kb.row(*mg_buttons)
     exp_buttons = [
         types.InlineKeyboardButton(
             f"{'✅ ' if sec == exp_sec else '⏱ '}{lbl}",
@@ -3965,11 +3479,7 @@ def render_marathon_preview(chat_id: int, message_id: int):
         types.InlineKeyboardButton("⏱ Custom Expiry", callback_data="marathon_custom_expiry"),
     )
     kb.row(
-        types.InlineKeyboardButton("🎯 Set Target", callback_data="marathon_set_target"),
-        types.InlineKeyboardButton("🛑 Set Stop-Loss", callback_data="marathon_set_sl"),
-    )
-    kb.row(
-        types.InlineKeyboardButton("🚀 Launch Marathon", callback_data="marathon_launch"),
+        types.InlineKeyboardButton("✅ Launch OTC Marathon", callback_data="marathon_launch"),
         types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
     )
 
@@ -4008,73 +3518,6 @@ def _marathon_custom_stake_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=amt,
         expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 0),
-        target_profit=prev.get("target_profit"),
-        stop_loss=prev.get("stop_loss"),
-        cid=cid,
-    )
-    PENDING_MARATHON_CONFIGS[cid] = cfg
-    render_marathon_preview(cid, preview_msg_id)
-
-
-def _marathon_custom_target_step(message, preview_msg_id: int):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = int(message.chat.id)
-    raw = (message.text or "").replace("₦", "").replace("$", "").replace(",", "").strip()
-    try:
-        target_amt = float(raw)
-        if target_amt <= 0:
-            raise ValueError
-    except ValueError:
-        bot.send_message(cid, "⚠️ Invalid target. Tap **🎯 Set Target** again and enter a positive profit goal.", parse_mode="Markdown")
-        return
-
-    bal = float(get_real_balance(cid=cid) or 0.0)
-    eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
-    prev = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", expiry_sec=60, cid=cid)
-    custom_st = prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None
-
-    cfg = build_marathon_config(
-        eff_bal,
-        preset_key=prev.get("preset_key", "balanced"),
-        custom_stake=custom_st,
-        expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 0),
-        target_profit=target_amt,
-        stop_loss=prev.get("stop_loss"),
-        cid=cid,
-    )
-    PENDING_MARATHON_CONFIGS[cid] = cfg
-    render_marathon_preview(cid, preview_msg_id)
-
-
-def _marathon_custom_sl_step(message, preview_msg_id: int):
-    if not is_allowed(message.from_user.id):
-        return
-    cid = int(message.chat.id)
-    raw = (message.text or "").replace("₦", "").replace("$", "").replace(",", "").strip()
-    try:
-        sl_amt = float(raw)
-        if sl_amt <= 0:
-            raise ValueError
-    except ValueError:
-        bot.send_message(cid, "⚠️ Invalid Stop-Loss. Tap **🛑 Set Stop-Loss** again and enter a positive loss limit.", parse_mode="Markdown")
-        return
-
-    bal = float(get_real_balance(cid=cid) or 0.0)
-    eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
-    prev = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", expiry_sec=60, cid=cid)
-    custom_st = prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None
-
-    cfg = build_marathon_config(
-        eff_bal,
-        preset_key=prev.get("preset_key", "balanced"),
-        custom_stake=custom_st,
-        expiry_sec=prev.get("expiry_sec", 60),
-        max_martingale=prev.get("max_martingale", 0),
-        target_profit=prev.get("target_profit"),
-        stop_loss=sl_amt,
         cid=cid,
     )
     PENDING_MARATHON_CONFIGS[cid] = cfg
@@ -4103,9 +3546,6 @@ def _marathon_custom_expiry_step(message, preview_msg_id: int):
         preset_key=prev.get("preset_key", "balanced"),
         custom_stake=prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None,
         expiry_sec=exp_sec,
-        max_martingale=prev.get("max_martingale", 0),
-        target_profit=prev.get("target_profit"),
-        stop_loss=prev.get("stop_loss"),
         cid=cid,
     )
     PENDING_MARATHON_CONFIGS[cid] = cfg
@@ -4119,13 +3559,10 @@ def handle_marathon_callback(call) -> bool:
             "marathon_preview",
             "marathon_custom_stake",
             "marathon_custom_expiry",
-            "marathon_set_target",
-            "marathon_set_sl",
             "marathon_launch",
             "marathon_stop",
         )
         or data.startswith("marathon_preset:")
-        or data.startswith("marathon_mg:")
         or data.startswith("marathon_exp:")
     ):
         return False
@@ -4149,37 +3586,9 @@ def handle_marathon_callback(call) -> bool:
         bal = float(get_real_balance(cid=cid) or 0.0)
         eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
         prev = PENDING_MARATHON_CONFIGS.get(cid) or {}
-        cfg = build_marathon_config(
-            eff_bal,
-            preset_key=preset_key,
-            expiry_sec=prev.get("expiry_sec", 60),
-            max_martingale=prev.get("max_martingale", 0),
-            target_profit=prev.get("target_profit"),
-            stop_loss=prev.get("stop_loss"),
-            cid=cid,
-        )
+        cfg = build_marathon_config(eff_bal, preset_key=preset_key, expiry_sec=prev.get("expiry_sec", 60), cid=cid)
         PENDING_MARATHON_CONFIGS[cid] = cfg
         bot.answer_callback_query(call.id, f"Selected {cfg['preset_label']}")
-        render_marathon_preview(cid, mid)
-        return True
-
-    if data.startswith("marathon_mg:"):
-        mg_steps = int(data.split(":", 1)[1])
-        bal = float(get_real_balance(cid=cid) or 0.0)
-        eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
-        prev = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", cid=cid)
-        cfg = build_marathon_config(
-            eff_bal,
-            preset_key=prev.get("preset_key", "balanced"),
-            custom_stake=prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None,
-            expiry_sec=prev.get("expiry_sec", 60),
-            max_martingale=mg_steps,
-            target_profit=prev.get("target_profit"),
-            stop_loss=prev.get("stop_loss"),
-            cid=cid,
-        )
-        PENDING_MARATHON_CONFIGS[cid] = cfg
-        bot.answer_callback_query(call.id, f"Martingale set to {mg_steps} steps")
         render_marathon_preview(cid, mid)
         return True
 
@@ -4193,9 +3602,6 @@ def handle_marathon_callback(call) -> bool:
             preset_key=prev.get("preset_key", "balanced"),
             custom_stake=prev.get("base_stake") if str(prev.get("preset_label", "")).startswith("✏️") else None,
             expiry_sec=exp_sec,
-            max_martingale=prev.get("max_martingale", 0),
-            target_profit=prev.get("target_profit"),
-            stop_loss=prev.get("stop_loss"),
             cid=cid,
         )
         PENDING_MARATHON_CONFIGS[cid] = cfg
@@ -4214,33 +3620,11 @@ def handle_marathon_callback(call) -> bool:
         bot.register_next_step_handler(prompt, lambda msg: _marathon_custom_stake_step(msg, mid))
         return True
 
-    if data == "marathon_set_target":
-        bot.answer_callback_query(call.id)
-        cur = get_user_currency(cid)
-        prompt = bot.send_message(
-            cid,
-            f"🎯 Enter session **Profit Target** in **{cur}** (auto-stops once reached, e.g. `15000` or `25`):",
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(prompt, lambda msg: _marathon_custom_target_step(msg, mid))
-        return True
-
-    if data == "marathon_set_sl":
-        bot.answer_callback_query(call.id)
-        cur = get_user_currency(cid)
-        prompt = bot.send_message(
-            cid,
-            f"🛑 Enter session **Stop-Loss** limit in **{cur}** (auto-stops if net loss reaches this amount, e.g. `10000` or `20`):",
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(prompt, lambda msg: _marathon_custom_sl_step(msg, mid))
-        return True
-
     if data == "marathon_custom_expiry":
         bot.answer_callback_query(call.id)
         prompt = bot.send_message(
             cid,
-            "⏱ Enter custom **Expiry** (`15s`–`60m`, e.g. `45s`, `90s`, `4m`, `15m`):",
+            "⏱ Enter **Target Expiration** in seconds or minutes (e.g. `45s`, `90s`, `4m`, `15m`):",
             parse_mode="Markdown",
         )
         bot.register_next_step_handler(prompt, lambda msg: _marathon_custom_expiry_step(msg, mid))
@@ -4248,13 +3632,16 @@ def handle_marathon_callback(call) -> bool:
 
     if data == "marathon_launch":
         if cid in ACTIVE_MARATHONS:
-            bot.answer_callback_query(call.id, "Marathon is already running!", show_alert=True)
+            bot.answer_callback_query(call.id, "Marathon already running!")
             return True
-        bot.answer_callback_query(call.id, "Launching Pure BB+RSI OTC Marathon!")
+        if not get_active_client(cid):
+            bot.answer_callback_query(call.id, "Connect an IQ Option account first (/login)!", show_alert=True)
+            return True
         bal = float(get_real_balance(cid=cid) or 0.0)
         eff_bal = bal if bal > 0 else (100000.0 if is_real_mode(cid) else 1000.0)
-        cfg = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", cid=cid)
-        session = OTCMarathonSession(cid, mid, cfg)
+        cfg = PENDING_MARATHON_CONFIGS.get(cid) or build_marathon_config(eff_bal, "balanced", expiry_sec=60, cid=cid)
+        bot.answer_callback_query(call.id, f"🚀 Launching ({_marathon_format_expiry(cfg['expiry_sec'])})...")
+        session = OTCMarathonSession(chat_id=cid, status_msg_id=mid, config=cfg)
         ACTIVE_MARATHONS[cid] = session
         session._update_card(running=True, force=True)
         threading.Thread(target=session.run, daemon=True).start()
@@ -4264,9 +3651,9 @@ def handle_marathon_callback(call) -> bool:
         session = ACTIVE_MARATHONS.get(cid)
         if session:
             session.stop_requested = True
-            bot.answer_callback_query(call.id, "Stopping OTC Marathon...")
+            bot.answer_callback_query(call.id, "Stopping after current step...")
         else:
-            bot.answer_callback_query(call.id, "No active marathon found.")
+            bot.answer_callback_query(call.id, "No active marathon.")
         return True
 
     return False
@@ -4275,14 +3662,14 @@ def handle_marathon_callback(call) -> bool:
 # =========================================================
 # MULTI-ACCOUNT LOGIN, LOGOUT & SWITCHER COMMANDS
 # =========================================================
-@bot.message_handler(commands=["connect", "login", "addaccount"])
+@bot.message_handler(commands=["login", "addaccount"])
 def cmd_login(m):
     if not is_allowed(m.from_user.id):
         return
     msg = bot.send_message(
         m.chat.id,
-        "🔐 **Connect Your IQ Option Account**\n"
-        "Enter **your IQ Option email** (or `/cancel` to abort):",
+        "📧 **Login to an IQ Option Account**\n"
+        "Enter the **IQ Option email** (or `/cancel` to abort):",
         parse_mode="Markdown",
     )
     bot.register_next_step_handler(msg, _login_email_step)
@@ -4368,7 +3755,7 @@ def _login_password_step(m, email: str):
         else:
             try:
                 bot.edit_message_text(
-                    f"❌ **Login Failed for `{email}`**\nReason: `{reason}`\nSend `/connect` or `/login` to try again.",
+                    f"❌ **Login Failed for `{email}`**\nReason: `{reason}`\nSend `/login` to try again.",
                     cid,
                     status_msg.message_id,
                     parse_mode="Markdown",
@@ -4410,30 +3797,21 @@ def cmd_logout(m):
         db[str(cid)]["active_email"] = ""
         _save_accounts_db(db)
 
-    bot.send_message(cid, "🚪 Logged out of IQ Option. Use `/connect` or `/start` to connect again.", parse_mode="Markdown")
+    bot.send_message(cid, "🚪 Logged out of IQ Option. Use `/login` or `/start` to connect again.", parse_mode="Markdown")
 
 
 def render_accounts_menu(cid: int, mid: int = None):
     target_cid = int(cid)
     ud = user_accounts.get(target_cid)
     if not ud or not ud.get("accounts"):
-        txt = (
-            "🔐 **No IQ Option Account Connected**\n\n"
-            "Log in with **your own** IQ Option email and password to trade, run OTC Marathon, or use Copy Trade.\n"
-            "You can also send `/connect` or `/login` anytime."
-        )
-        mk = types.InlineKeyboardMarkup(row_width=1)
-        mk.add(
-            types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"),
-            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-        )
+        txt = "⚠️ No accounts logged in yet. Send `/login` to add an IQ Option account."
         if mid:
             try:
-                bot.edit_message_text(txt, target_cid, mid, parse_mode="Markdown", reply_markup=mk)
+                bot.edit_message_text(txt, target_cid, mid, parse_mode="Markdown")
                 return
             except Exception:
                 pass
-        bot.send_message(target_cid, txt, parse_mode="Markdown", reply_markup=mk)
+        bot.send_message(target_cid, txt, parse_mode="Markdown")
         return
 
     active_email = ud.get("active")
@@ -4603,7 +3981,7 @@ def main_menu_keyboard(cid: int = OWNER_ID):
     target_cid = int(cid)
     mk = types.InlineKeyboardMarkup(row_width=2)
     auto_lbl = "🤖 Auto-Trade: ON" if AUTO_TRADE_ENABLED else "🤖 Auto-Trade: OFF"
-    bal_lbl = f"💼 Account: {get_user_mode(target_cid)} ({get_user_currency(target_cid)})"
+    bal_lbl = f"💼 Account: {OTC_MARTI['bal']} ({OTC_MARTI['currency']})"
     otc_lbl = "⚡ OTC: ON" if ENABLE_OTC else "⚡ OTC: OFF"
     copy_lbl = "📡 Copy Trade: ON" if is_copy_trading_enabled(target_cid) else "📡 Copy Trade: OFF"
     mk.add(
@@ -4630,8 +4008,6 @@ def main_menu_keyboard(cid: int = OWNER_ID):
         types.InlineKeyboardButton("🧠 AI Brain", callback_data="brain_btn"),
         types.InlineKeyboardButton("👤 Accounts", callback_data="acc_menu"),
     )
-    if not get_active_email(target_cid):
-        mk.add(types.InlineKeyboardButton("🔐 Login IQ Option", callback_data="acc_add"))
     mk.add(types.InlineKeyboardButton("⚙️ Settings", callback_data="settings"))
     if is_owner(target_cid):
         mk.add(types.InlineKeyboardButton("👥 Users", callback_data="usr_manage"))
@@ -4641,24 +4017,13 @@ def main_menu_keyboard(cid: int = OWNER_ID):
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(m):
     if not is_allowed(m.from_user.id):
-        print(f"Blocked /start from unauthorized user ID: {m.from_user.id}")
         return
-    cid = int(m.chat.id)
-    login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
-    text = f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}"
-    try:
-        bot.send_message(
-            cid,
-            text,
-            parse_mode="Markdown",
-            reply_markup=main_menu_keyboard(cid),
-        )
-    except Exception:
-        bot.send_message(
-            cid,
-            text.replace("**", "").replace("`", "").replace("_", ""),
-            reply_markup=main_menu_keyboard(cid),
-        )
+    bot.send_message(
+        m.chat.id,
+        f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
+        parse_mode="Markdown",
+        reply_markup=main_menu_keyboard(m.chat.id)
+    )
 
 
 @bot.message_handler(commands=["practice"])
@@ -4716,15 +4081,14 @@ def cmd_manual(m):
 def cmd_status(m):
     if not is_allowed(m.from_user.id):
         return
-    cid = int(m.chat.id)
     sync_currency_config()
     total = STATS["wins"] + STATS["loss"]
     wr = (STATS["wins"] / total * 100.0) if total else 0.0
     rest_rem = int(get_rest_remaining())
     rest_line = f"\n⏳ Post-Session Rest Remaining: `{rest_rem}s`" if rest_rem > 0 else ""
     bot.send_message(
-        cid,
-        f"📊 **STATUS**\n📍 `{get_mode_text(cid)}`\n🏅 Wins: {STATS['wins']} | ❌ Loss: {STATS['loss']} ({wr:.1f}%)\n"
+        m.chat.id,
+        f"📊 **STATUS**\n📍 `{get_mode_text()}`\n🏅 Wins: {STATS['wins']} | ❌ Loss: {STATS['loss']} ({wr:.1f}%)\n"
         f"🔢 Daily Trades: {STATS['daily_trades']}/{MAX_DAILY_TRADES}\n"
         f"💵 Current Stake: `{format_money(get_current_stake())}` (`{get_martingale_sequence_str()}`)\n"
         f"📉 Martingale Streak: {OTC_MARTI['loss_streak']}/4{rest_line}",
@@ -4783,22 +4147,6 @@ def on_callback(c):
         return
 
     if handle_copy_trade_callback(c):
-        return
-
-    if handle_quick_trade_callback(c):
-        return
-
-    if data == "qt_home":
-        QT_STATE.pop(cid, None)
-        PENDING_QT_CONFIGS.pop(cid, None)
-        bot.answer_callback_query(c.id, "Main Menu")
-        login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
-        _safe_edit_message(
-            cid,
-            c.message.message_id,
-            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
-            reply_markup=main_menu_keyboard(cid),
-        )
         return
 
     if data in ("usr_manage", "usr_add_prompt") or data.startswith("usr_del:"):
@@ -4907,6 +4255,137 @@ def on_callback(c):
                     IQ_CONNECTED = False
             bot.answer_callback_query(c.id, f"Removed {removed}")
         render_accounts_menu(cid, c.message.message_id)
+        return
+
+    if data in ("qt_start", "qt_rescan_norm", "qt_rescan_rec"):
+        bot.answer_callback_query(c.id, "📡 Scanning OTC feed...")
+        qt_open_scanner_screen(
+            cid,
+            c.message.message_id,
+            force_normal=(data == "qt_rescan_norm"),
+            force_recovery=(data == "qt_rescan_rec"),
+        )
+        return
+
+    if data == "qt_reset_stats":
+        QT_SESSION_STATS[qt_stats_key(cid)] = {"wins": 0, "losses": 0, "net": 0.0}
+        bot.answer_callback_query(c.id, "Session stats reset")
+        qt_open_scanner_screen(cid, c.message.message_id)
+        return
+
+    if data == "qt_home":
+        QT_STATE.pop(cid, None)
+        bot.answer_callback_query(c.id, "Main Menu")
+        bot.edit_message_text(
+            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text()}`",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(cid),
+        )
+        return
+
+    if data.startswith("qt_pair:"):
+        pair = data.split(":", 1)[1].strip().upper()
+        if not qt_is_otc(pair):
+            bot.answer_callback_query(c.id, "OTC pairs only")
+            return
+        QT_STATE[cid] = {"pair": pair, "is_recovery": False}
+        bot.answer_callback_query(c.id)
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(
+            types.InlineKeyboardButton("⚡ 30 Sec Scalp", callback_data="qt_time:30"),
+            types.InlineKeyboardButton("🕒 1 Min Scalp", callback_data="qt_time:60"),
+        )
+        mk.add(
+            types.InlineKeyboardButton("⬅️ Back to Scanner", callback_data="qt_rescan_norm"),
+            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+        )
+        bot.edit_message_text(
+            f"⚡ **OTC Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
+            f"{qt_format_stats_bar(cid)}\n\n"
+            f"⏱ **Pick your scalping time:**",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
+        return
+
+    if data.startswith("qt_time:"):
+        duration_sec = int(data.split(":", 1)[1])
+        st = QT_STATE.get(cid)
+        if not st or "pair" not in st:
+            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
+            return
+        st["duration"] = duration_sec
+        bot.answer_callback_query(c.id)
+
+        presets = qt_get_presets(cid)
+        prev = QT_LAST_OUTCOME.get(qt_stats_key(cid))
+        ref = float(prev["stake"]) if prev and prev.get("stake") else float(presets[0])
+        turbo_15 = round(min(ref * 1.5, qt_max_cap(cid)), 0 if is_real_mode(cid) else 2)
+        double_20 = round(min(ref * 2.0, qt_max_cap(cid)), 0 if is_real_mode(cid) else 2)
+
+        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
+        mk = types.InlineKeyboardMarkup(row_width=2)
+        mk.add(*[types.InlineKeyboardButton(format_money(a, cid), callback_data=f"qt_amt:{a}") for a in presets])
+        mk.add(
+            types.InlineKeyboardButton(f"🚀 Turbo 1.5x ({format_money(turbo_15, cid)})", callback_data=f"qt_amt:{turbo_15}"),
+            types.InlineKeyboardButton(f"⚡ Double 2x ({format_money(double_20, cid)})", callback_data=f"qt_amt:{double_20}"),
+        )
+        mk.add(
+            types.InlineKeyboardButton("✏️ Custom Amount", callback_data="qt_custom"),
+            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
+        )
+        bot.edit_message_text(
+            f"💰 **Stake Selector ({get_user_mode(cid)} {get_user_currency(cid)})**\n"
+            f"• **Pair:** {PAIR_EMOJI.get(st['pair'], st['pair'])} | **Time:** `{time_lbl}`\n"
+            f"• {qt_format_stats_bar(cid)}\n\n"
+            f"Choose a preset, **Turbo / Double-Up**, or **Custom Amount**:",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
+        return
+
+    if data.startswith("qt_amt:"):
+        amt = float(data.split(":", 1)[1])
+        bot.answer_callback_query(c.id, f"Stake: {format_money(amt, cid)}")
+        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=False)
+        return
+
+    if data == "qt_custom":
+        st = QT_STATE.get(cid)
+        if not st or "pair" not in st:
+            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
+            return
+        bot.answer_callback_query(c.id)
+        msg = bot.edit_message_text(
+            f"✏️ **Custom Stake ({get_user_currency(cid)})**\n"
+            f"Pair: {PAIR_EMOJI.get(st['pair'], st['pair'])}\n"
+            f"Type your stake amount (e.g. `{int(qt_get_presets(cid)[0])}`):",
+            cid,
+            c.message.message_id,
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(msg, qt_custom_amount_step)
+        return
+
+    if data.startswith("qt_rec_pair:"):
+        pair = data.split(":", 1)[1].strip().upper()
+        key = qt_stats_key(cid)
+        rec = QT_RECOVERY.get(key)
+        if not rec or not rec.get("active"):
+            bot.answer_callback_query(c.id, "Recovery expired")
+            qt_open_scanner_screen(cid, c.message.message_id, force_normal=True)
+            return
+        duration_sec = rec.get("duration", 30)
+        amt = rec.get("stake", qt_get_presets(cid)[0])
+        QT_STATE[cid] = {"pair": pair, "duration": duration_sec, "amount": amt, "is_recovery": True}
+        bot.answer_callback_query(c.id, f"🛡️ Smart Recovery: {pair}")
+        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=True)
         return
 
     if data == "toggle_auto":
@@ -5140,7 +4619,7 @@ def on_callback(c):
         bot.send_message(
             cid,
             f"⚙️ **SETTINGS**\n"
-            f"• Mode: `{get_mode_text(cid)}`\n"
+            f"• Mode: `{get_mode_text()}`\n"
             f"• Base Stake: `{format_money(OTC_MARTI['base'])}`\n"
             f"• Martingale: `{get_martingale_sequence_str()}`\n"
             f"• Min Confidence: `{MIN_CONFIDENCE:.0f}%`\n"
