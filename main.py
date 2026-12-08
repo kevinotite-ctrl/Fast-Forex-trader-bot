@@ -685,46 +685,32 @@ def send_photo_to_channel_sync(photo_url, caption):
 def format_channel_signal(pair, dir_, conf, price, entry_time_txt, expiry=120):
     if dir_ == "CALL":
         action = "🟢 BUY / CALL ⬆️"
-        meaning = "The Price Is Expected To Go UP, So Press The GREEN BUY / CALL Button In IQ Option"
+        btn = "GREEN (UP)"
     else:
         action = "🔴 SELL / PUT ⬇️"
-        meaning = "The Price Is Expected To Go DOWN, So Press The RED SELL / PUT Button In IQ Option"
+        btn = "RED (DOWN)"
+
     pair_name = PAIR_EMOJI.get(pair, pair)
     price_txt = f"{price:.5f}" if price and price != 0 else "Market Price"
     expiry_min = max(1, int(expiry // 60)) if expiry else 2
-    return f"""🔥🔥🔥 TRAILBLAZER SIGNAL 🔥🔥🔥
 
-💱 Pair: {pair_name}
-📊 Signal: {action}
-🎯 Confidence: {conf:.0f}%
+    return f"""🔥 **TRAILBLAZER SIGNAL** 🔥
 
-💡 What It Means:
-{meaning}
+💱 **Pair:** {pair_name}
+📊 **Action:** {action}
+⏰ **Entry Time:** {entry_time_txt}
+⏱️ **Expiry:** {expiry_min} Mins
+💰 **Entry Price:** {price_txt}
+🎯 **Confidence:** {conf:.0f}%
 
 ━━━━━━━━━━━━━━━━━━
-⏰ ENTRY TIME: {entry_time_txt}
-💰 ENTRY PRICE: {price_txt}
-💵 STAKE: ₦1,400 / $1 (Next: ₦2,800 / $2 -> ₦5,600 / $4 -> ₦11,200 / $8)
-⏱️ EXPIRY: {expiry_min} Minutes - Use The Same Expiry As Shown Here
-━━━━━━━━━━━━━━━━━━
+⚡ **QUICK GUIDE (IQ Option):**
+1. Select **{pair}** & set expiry to **{expiry_min}m**.
+2. At **{entry_time_txt}**, press **{btn}**.
+3. **Stake:** ₦1,400 ($1) *(Martingale: $2 → $4 → $8)*
 
-👣 HOW TO TRADE THIS SIGNAL (STEP BY STEP):
-1️⃣ Open The IQ Option App
-2️⃣ Search For {pair}
-3️⃣ Wait Until The Time Reaches {entry_time_txt}
-4️⃣ Set Expiry To {expiry_min} Minutes
-5️⃣ Press {action}
-6️⃣ Enter With ₦1,400 ($1) And Wait For {expiry_min} Minutes
-
-⚠️ RULES:
-✅ Enter Exactly At The Entry Time, Do Not Enter Late
-✅ Do Not Be Greedy - Follow ₦1,400, ₦2,800, ₦5,600, ₦11,200 ($1, $2, $4, $8) Only
-✅ If You Win, Go Back To ₦1,400 ($1)
-❌ Do Not Overtrade
-
-📢 Channel: @KEVINTRAILBLAZE
-Good Luck! 💪🤑
-"""
+⚠️ *Enter on time. Reset to $1 after a win.*
+📢 @KEVINTRAILBLAZE | Good Luck! 🤑"""
 
 
 def format_channel_pullback_signal(pair, dir_, entry_time_txt, level_idx=1, amount=2800.0, expiry=120):
