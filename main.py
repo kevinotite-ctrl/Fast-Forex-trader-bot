@@ -4672,15 +4672,24 @@ def main_menu_keyboard(cid: int = OWNER_ID):
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(m):
     if not is_allowed(m.from_user.id):
+        print(f"Blocked /start from unauthorized user ID: {m.from_user.id}")
         return
     cid = int(m.chat.id)
     login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
-    bot.send_message(
-        cid,
-        f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
-        parse_mode="Markdown",
-        reply_markup=main_menu_keyboard(cid)
-    )
+    text = f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}"
+    try:
+        bot.send_message(
+            cid,
+            text,
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(cid),
+        )
+    except Exception:
+        bot.send_message(
+            cid,
+            text.replace("**", "").replace("`", "").replace("_", ""),
+            reply_markup=main_menu_keyboard(cid),
+        )
 
 
 @bot.message_handler(commands=["practice"])
@@ -4807,6 +4816,22 @@ def on_callback(c):
     if handle_copy_trade_callback(c):
         return
 
+    if handle_quick_trade_callback(c):
+        return
+
+    if data == "qt_home":
+        QT_STATE.pop(cid, None)
+        PENDING_QT_CONFIGS.pop(cid, None)
+        bot.answer_callback_query(c.id, "Main Menu")
+        login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
+        _safe_edit_message(
+            cid,
+            c.message.message_id,
+            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
+            reply_markup=main_menu_keyboard(cid),
+        )
+        return
+
     if data in ("usr_manage", "usr_add_prompt") or data.startswith("usr_del:"):
         if not is_owner(c.from_user.id):
             bot.answer_callback_query(c.id, "⛔ Owner only", show_alert=True)
@@ -4913,138 +4938,6 @@ def on_callback(c):
                     IQ_CONNECTED = False
             bot.answer_callback_query(c.id, f"Removed {removed}")
         render_accounts_menu(cid, c.message.message_id)
-        return
-
-    if data in ("qt_start", "qt_rescan_norm", "qt_rescan_rec"):
-        bot.answer_callback_query(c.id, "📡 Scanning OTC feed...")
-        qt_open_scanner_screen(
-            cid,
-            c.message.message_id,
-            force_normal=(data == "qt_rescan_norm"),
-            force_recovery=(data == "qt_rescan_rec"),
-        )
-        return
-
-    if data == "qt_reset_stats":
-        QT_SESSION_STATS[qt_stats_key(cid)] = {"wins": 0, "losses": 0, "net": 0.0}
-        bot.answer_callback_query(c.id, "Session stats reset")
-        qt_open_scanner_screen(cid, c.message.message_id)
-        return
-
-    if data == "qt_home":
-        QT_STATE.pop(cid, None)
-        bot.answer_callback_query(c.id, "Main Menu")
-        login_hint = "" if get_active_email(cid) else "\n🔐 _No IQ account linked yet — tap **Login IQ Option** or send `/connect` to log in._"
-        bot.edit_message_text(
-            f"🔥 **TRAILBLAZER V18 CONTROL PANEL**\n📍 `{get_mode_text(cid)}`{login_hint}",
-            cid,
-            c.message.message_id,
-            parse_mode="Markdown",
-            reply_markup=main_menu_keyboard(cid),
-        )
-        return
-
-    if data.startswith("qt_pair:"):
-        pair = data.split(":", 1)[1].strip().upper()
-        if not qt_is_otc(pair):
-            bot.answer_callback_query(c.id, "OTC pairs only")
-            return
-        QT_STATE[cid] = {"pair": pair, "is_recovery": False}
-        bot.answer_callback_query(c.id)
-        mk = types.InlineKeyboardMarkup(row_width=2)
-        mk.add(
-            types.InlineKeyboardButton("⚡ 30 Sec Scalp", callback_data="qt_time:30"),
-            types.InlineKeyboardButton("🕒 1 Min Scalp", callback_data="qt_time:60"),
-        )
-        mk.add(
-            types.InlineKeyboardButton("⬅️ Back to Scanner", callback_data="qt_rescan_norm"),
-            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-        )
-        bot.edit_message_text(
-            f"⚡ **OTC Pair:** {PAIR_EMOJI.get(pair, pair)}\n"
-            f"{qt_format_stats_bar(cid)}\n\n"
-            f"⏱ **Pick your scalping time:**",
-            cid,
-            c.message.message_id,
-            parse_mode="Markdown",
-            reply_markup=mk,
-        )
-        return
-
-    if data.startswith("qt_time:"):
-        duration_sec = int(data.split(":", 1)[1])
-        st = QT_STATE.get(cid)
-        if not st or "pair" not in st:
-            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
-            return
-        st["duration"] = duration_sec
-        bot.answer_callback_query(c.id)
-
-        presets = qt_get_presets(cid)
-        prev = QT_LAST_OUTCOME.get(qt_stats_key(cid))
-        ref = float(prev["stake"]) if prev and prev.get("stake") else float(presets[0])
-        turbo_15 = round(min(ref * 1.5, qt_max_cap(cid)), 0 if is_real_mode(cid) else 2)
-        double_20 = round(min(ref * 2.0, qt_max_cap(cid)), 0 if is_real_mode(cid) else 2)
-
-        time_lbl = "30 Sec" if duration_sec == 30 else "1 Min"
-        mk = types.InlineKeyboardMarkup(row_width=2)
-        mk.add(*[types.InlineKeyboardButton(format_money(a, cid), callback_data=f"qt_amt:{a}") for a in presets])
-        mk.add(
-            types.InlineKeyboardButton(f"🚀 Turbo 1.5x ({format_money(turbo_15, cid)})", callback_data=f"qt_amt:{turbo_15}"),
-            types.InlineKeyboardButton(f"⚡ Double 2x ({format_money(double_20, cid)})", callback_data=f"qt_amt:{double_20}"),
-        )
-        mk.add(
-            types.InlineKeyboardButton("✏️ Custom Amount", callback_data="qt_custom"),
-            types.InlineKeyboardButton("🏠 Main Menu", callback_data="qt_home"),
-        )
-        bot.edit_message_text(
-            f"💰 **Stake Selector ({get_user_mode(cid)} {get_user_currency(cid)})**\n"
-            f"• **Pair:** {PAIR_EMOJI.get(st['pair'], st['pair'])} | **Time:** `{time_lbl}`\n"
-            f"• {qt_format_stats_bar(cid)}\n\n"
-            f"Choose a preset, **Turbo / Double-Up**, or **Custom Amount**:",
-            cid,
-            c.message.message_id,
-            parse_mode="Markdown",
-            reply_markup=mk,
-        )
-        return
-
-    if data.startswith("qt_amt:"):
-        amt = float(data.split(":", 1)[1])
-        bot.answer_callback_query(c.id, f"Stake: {format_money(amt, cid)}")
-        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=False)
-        return
-
-    if data == "qt_custom":
-        st = QT_STATE.get(cid)
-        if not st or "pair" not in st:
-            bot.answer_callback_query(c.id, "Session expired. Tap /start.")
-            return
-        bot.answer_callback_query(c.id)
-        msg = bot.edit_message_text(
-            f"✏️ **Custom Stake ({get_user_currency(cid)})**\n"
-            f"Pair: {PAIR_EMOJI.get(st['pair'], st['pair'])}\n"
-            f"Type your stake amount (e.g. `{int(qt_get_presets(cid)[0])}`):",
-            cid,
-            c.message.message_id,
-            parse_mode="Markdown",
-        )
-        bot.register_next_step_handler(msg, qt_custom_amount_step)
-        return
-
-    if data.startswith("qt_rec_pair:"):
-        pair = data.split(":", 1)[1].strip().upper()
-        key = qt_stats_key(cid)
-        rec = QT_RECOVERY.get(key)
-        if not rec or not rec.get("active"):
-            bot.answer_callback_query(c.id, "Recovery expired")
-            qt_open_scanner_screen(cid, c.message.message_id, force_normal=True)
-            return
-        duration_sec = rec.get("duration", 30)
-        amt = rec.get("stake", qt_get_presets(cid)[0])
-        QT_STATE[cid] = {"pair": pair, "duration": duration_sec, "amount": amt, "is_recovery": True}
-        bot.answer_callback_query(c.id, f"🛡️ Smart Recovery: {pair}")
-        qt_run_analyzing_and_execute(cid, c.message.message_id, amt, is_recovery=True)
         return
 
     if data == "toggle_auto":
